@@ -24,10 +24,10 @@ def get_runner(parallel: bool = True):
 
 @njit(parallel=True, cache=True)
 def _run_all_parallel(plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
-                      cp, sp, ip, fp, schedule, ncomp, nlayer,
-                      dz, dzsum, th_fc, th_s, th_wp, th_dry, ksat, tau,
-                      layer, penetrability, th_init,
-                      th2d, thnew2d, flux2d, aer2d,
+                      cp, sp, ip, fp, gp, schedule, z_gw, ncomp, nlayer,
+                      dz, dzsum, z_mid, th_fc, th_s, th_wp, th_dry, ksat, tau,
+                      acr, bcr, layer, penetrability, th_init,
+                      th2d, thnew2d, flux2d, aer2d, thfcadj2d,
                       evap_time_steps, max_season_days,
                       out_final, save_daily, out_daily):
     npix = plant_idx.shape[0]
@@ -37,21 +37,22 @@ def _run_all_parallel(plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
             out_final[p, OF_STATUS] = STATUS_NOT_SIMULATED
         else:
             _run_pixel(p, pi, nt, tmin2d, tmax2d, prcp2d, et02d,
-                       cp[p], sp[p], ip[p], fp[p], schedule, ncomp, nlayer,
-                       dz, dzsum, th_fc[p], th_s[p], th_wp[p], th_dry[p],
-                       ksat[p], tau[p],
+                       cp[p], sp[p], ip[p], fp[p], gp[p], schedule, z_gw,
+                       ncomp, nlayer,
+                       dz, dzsum, z_mid, th_fc[p], th_s[p], th_wp[p], th_dry[p],
+                       ksat[p], tau[p], acr[p], bcr[p],
                        layer, penetrability[p], th_init[p],
-                       th2d[p], thnew2d[p], flux2d[p], aer2d[p],
+                       th2d[p], thnew2d[p], flux2d[p], aer2d[p], thfcadj2d[p],
                        evap_time_steps, max_season_days,
                        out_final, save_daily, out_daily)
 
 
 @njit(parallel=False, cache=True)
 def _run_all_serial(plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
-                    cp, sp, ip, fp, schedule, ncomp, nlayer,
-                    dz, dzsum, th_fc, th_s, th_wp, th_dry, ksat, tau,
-                    layer, penetrability, th_init,
-                    th2d, thnew2d, flux2d, aer2d,
+                    cp, sp, ip, fp, gp, schedule, z_gw, ncomp, nlayer,
+                    dz, dzsum, z_mid, th_fc, th_s, th_wp, th_dry, ksat, tau,
+                    acr, bcr, layer, penetrability, th_init,
+                    th2d, thnew2d, flux2d, aer2d, thfcadj2d,
                     evap_time_steps, max_season_days,
                     out_final, save_daily, out_daily):
     npix = plant_idx.shape[0]
@@ -61,10 +62,11 @@ def _run_all_serial(plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
             out_final[p, OF_STATUS] = STATUS_NOT_SIMULATED
         else:
             _run_pixel(p, pi, nt, tmin2d, tmax2d, prcp2d, et02d,
-                       cp[p], sp[p], ip[p], fp[p], schedule, ncomp, nlayer,
-                       dz, dzsum, th_fc[p], th_s[p], th_wp[p], th_dry[p],
-                       ksat[p], tau[p],
+                       cp[p], sp[p], ip[p], fp[p], gp[p], schedule, z_gw,
+                       ncomp, nlayer,
+                       dz, dzsum, z_mid, th_fc[p], th_s[p], th_wp[p], th_dry[p],
+                       ksat[p], tau[p], acr[p], bcr[p],
                        layer, penetrability[p], th_init[p],
-                       th2d[p], thnew2d[p], flux2d[p], aer2d[p],
+                       th2d[p], thnew2d[p], flux2d[p], aer2d[p], thfcadj2d[p],
                        evap_time_steps, max_season_days,
                        out_final, save_daily, out_daily)

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import numpy as np
 
-from aquagrid.kernels.constants import CP_N, FP_N, IP_N, OD_N, OF_N
-from aquagrid.params import default_field_params, default_irrigation_params
+from aquagrid.kernels.constants import CP_N, FP_N, GP_N, IP_N, OD_N, OF_N
+from aquagrid.params import (
+    default_field_params, default_groundwater_params, default_irrigation_params,
+)
 
 _HYDRAULIC = (
-    "th_fc", "th_s", "th_wp", "th_dry", "ksat", "tau", "penetrability",
+    "th_fc", "th_s", "th_wp", "th_dry", "ksat", "tau", "acr", "bcr",
+    "penetrability",
 )
-_GEOMETRY = ("dz", "dzsum", "layer")
+_GEOMETRY = ("dz", "dzsum", "z_mid", "layer")
 
 
 def _pixel_rows(arr: np.ndarray, npix: int, name: str) -> np.ndarray:
@@ -41,6 +44,8 @@ def run_grid_arrays(
     th_init: np.ndarray,
     ip: np.ndarray | None = None,
     fp: np.ndarray | None = None,
+    gp: np.ndarray | None = None,
+    z_gw: np.ndarray | None = None,
     schedule: np.ndarray | None = None,
     backend: str = "cpu",
     save_daily: bool = False,
@@ -64,6 +69,11 @@ def run_grid_arrays(
             ``None`` is rainfed (method 0).
         fp: field-management parameters, shape (FP_N,) shared or
             (npixel, FP_N). ``None`` leaves field management off.
+        gp: groundwater and tile-drainage parameters, shape (GP_N,)
+            shared or (npixel, GP_N). ``None`` leaves both off.
+        z_gw: water-table depth (m), shape (time,) or (time, npixel).
+            ``None`` is an unused series. Read only when the water table
+            flag in ``gp`` is on.
         schedule: method-3 depths (mm), shape (time, npixel). ``None``
             is an all-zero schedule. Other methods do not read it.
 
@@ -95,6 +105,23 @@ def run_grid_arrays(
     fp2 = _pixel_rows(fp, npix, "fp")
     if fp2.shape[1] != FP_N:
         raise ValueError(f"fp has {fp2.shape[1]} parameters, expected {FP_N}")
+    if gp is None:
+        gp = default_groundwater_params()
+    gp2 = _pixel_rows(gp, npix, "gp")
+    if gp2.shape[1] != GP_N:
+        raise ValueError(f"gp has {gp2.shape[1]} parameters, expected {GP_N}")
+    if z_gw is None:
+        z_gw = np.zeros((nt, npix), f8)
+    else:
+        z_gw = np.ascontiguousarray(z_gw, f8)
+        if z_gw.ndim == 1:
+            if z_gw.shape != (nt,):
+                raise ValueError(
+                    f"z_gw length {z_gw.shape[0]} does not match time={nt}")
+            z_gw = np.repeat(z_gw[:, None], npix, axis=1)
+        elif z_gw.shape != (nt, npix):
+            raise ValueError(
+                f"z_gw shape {z_gw.shape} does not match ({nt}, {npix})")
     if schedule is None:
         schedule = np.zeros((nt, npix), f8)
     else:
@@ -116,6 +143,7 @@ def run_grid_arrays(
     thnew2d = np.zeros((npix, ncomp), f8)
     flux2d = np.zeros((npix, ncomp), f8)
     aer2d = np.zeros((npix, ncomp), f8)
+    thfcadj2d = np.zeros((npix, ncomp), f8)
 
     out_final = np.zeros((npix, OF_N), f8)
     if save_daily:
@@ -125,13 +153,13 @@ def run_grid_arrays(
 
     args = (
         plant_idx, nt, tmin, tmax, prcp, et0,
-        cp2, sp2, ip2, fp2, schedule,
+        cp2, sp2, ip2, fp2, gp2, schedule, z_gw,
         ncomp, nlayer,
-        geom["dz"], geom["dzsum"],
+        geom["dz"], geom["dzsum"], geom["z_mid"],
         hyd["th_fc"], hyd["th_s"], hyd["th_wp"], hyd["th_dry"],
-        hyd["ksat"], hyd["tau"],
+        hyd["ksat"], hyd["tau"], hyd["acr"], hyd["bcr"],
         geom["layer"], hyd["penetrability"], thini,
-        th2d, thnew2d, flux2d, aer2d,
+        th2d, thnew2d, flux2d, aer2d, thfcadj2d,
         int(evap_time_steps), int(max_season_days),
         out_final, save_daily, out_daily,
     )

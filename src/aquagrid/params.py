@@ -10,6 +10,7 @@ the flattening and the static (weather-independent) parts of
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import xarray as xr
 
 from aquagrid.kernels import constants as C
@@ -421,20 +422,95 @@ def soil_params(soil, zmax: float | None = None
     sp[C.SP_FWCC] = soil.fwcc
     sp[C.SP_F_WREL_EXP] = soil.f_wrel_exp
     sp[C.SP_F_EVAP] = soil.f_evap
+    sp[C.SP_FSHAPE_CR] = soil.fshape_cr
 
+    acr, bcr = profile_capillary(prof)
     arrays = {
         "dz": prof.dz.to_numpy(np.float64),
         "dzsum": prof.dzsum.to_numpy(np.float64),
+        # Midpoints are the ones AquaCrop-OSPy stored before thickening
+        # compartments. fill_nan refreshes dz and dzsum and leaves zMid.
+        "z_mid": prof.zMid.to_numpy(np.float64),
         "th_fc": prof.th_fc.to_numpy(np.float64),
         "th_s": prof.th_s.to_numpy(np.float64),
         "th_wp": prof.th_wp.to_numpy(np.float64),
         "th_dry": prof.th_dry.to_numpy(np.float64),
         "ksat": prof.Ksat.to_numpy(np.float64),
         "tau": prof.tau.to_numpy(np.float64),
+        "acr": acr,
+        "bcr": bcr,
         "layer": prof.Layer.to_numpy(np.float64),
         "penetrability": prof.penetrability.to_numpy(np.float64),
     }
     return sp, arrays
+
+
+def capillary_coefficients(th_wp, th_fc, th_s, ksat):
+    """AquaCrop v7 ``aCR`` and ``bCR`` from Ksat and the soil class.
+
+    The class split is the one in ``Soil.add_capillary_rise_params``.
+    A non-positive Ksat yields zeros: the logarithm is undefined and
+    capillary rise does not run.
+    """
+    th_wp = np.asarray(th_wp, np.float64)
+    th_fc = np.asarray(th_fc, np.float64)
+    th_s = np.asarray(th_s, np.float64)
+    ksat = np.asarray(ksat, np.float64)
+    safe = np.where(ksat > 0.0, ksat, 1.0)
+    logk = np.log(safe)
+    a_sandy = -0.3112 - ksat / 100000.0
+    b_sandy = -1.4936 + 0.2416 * logk
+    a_loamy = -0.4986 + 9.0 * ksat / 100000.0
+    b_loamy = -2.1320 + 0.4778 * logk
+    a_sc = -0.5677 - 4.0 * ksat / 100000.0
+    b_sc = -3.7189 + 0.5922 * logk
+    a_sic = -0.6366 + 8.0 * ksat / 10000.0
+    b_sic = -1.9165 + 0.7063 * logk
+
+    a = np.array(a_sic, dtype=np.float64, copy=True)
+    b = np.array(b_sic, dtype=np.float64, copy=True)
+    shallow = th_s <= 0.55
+    wet = shallow & (th_wp >= 0.20)
+    silty = wet & (th_s >= 0.49) & (th_fc >= 0.40)
+    sandy_clay = wet & ~silty
+    dry = shallow & (th_wp < 0.20)
+    sandy = dry & (th_fc < 0.23)
+    rest = dry & ~sandy
+    sandy_clay2 = rest & (th_wp > 0.16) & (ksat < 100.0)
+    sandy2 = rest & ~sandy_clay2 & (th_wp < 0.06) & (th_fc < 0.28) & (ksat > 750.0)
+    loamy = rest & ~sandy_clay2 & ~sandy2
+
+    a = np.where(silty | ~shallow, a_sic, a)
+    b = np.where(silty | ~shallow, b_sic, b)
+    a = np.where(sandy_clay | sandy_clay2, a_sc, a)
+    b = np.where(sandy_clay | sandy_clay2, b_sc, b)
+    a = np.where(sandy | sandy2, a_sandy, a)
+    b = np.where(sandy | sandy2, b_sandy, b)
+    a = np.where(loamy, a_loamy, a)
+    b = np.where(loamy, b_loamy, b)
+    a = np.where(ksat > 0.0, a, 0.0)
+    b = np.where(ksat > 0.0, b, 0.0)
+    return a, b
+
+
+def profile_capillary(prof) -> tuple[np.ndarray, np.ndarray]:
+    """Per-compartment ``aCR``/``bCR`` from each layer's mean hydraulics."""
+    n = len(prof)
+    acr = np.zeros(n, np.float64)
+    bcr = np.zeros(n, np.float64)
+    layers = prof.Layer.to_numpy()
+    for layer in np.unique(layers):
+        positions = np.flatnonzero(layers == layer)
+        sub = prof.iloc[positions]
+        a, b = capillary_coefficients(
+            float(sub.th_wp.mean()),
+            float(sub.th_fc.mean()),
+            float(sub.th_s.mean()),
+            float(sub.Ksat.mean()),
+        )
+        acr[positions] = float(np.asarray(a))
+        bcr[positions] = float(np.asarray(b))
+    return acr, bcr
 
 
 def initial_water_content(soil, kind: str = "FC") -> np.ndarray:
@@ -506,6 +582,77 @@ def default_field_params() -> np.ndarray:
     from aquacrop import FieldMngt
 
     return field_params_array(FieldMngt())
+
+
+def groundwater_params_array(groundwater, soil) -> np.ndarray:
+    """Water-table flag plus the soil's tile-drainage settings.
+
+    ``drain_target`` is NaN when the soil leaves it as ``None``, which
+    means field capacity. Depths are metres.
+    """
+    gp = np.zeros(C.GP_N, dtype=np.float64)
+    present = (
+        groundwater is not None
+        and str(groundwater.water_table).upper() == "Y"
+    )
+    gp[C.GP_WATER_TABLE] = 1.0 if present else 0.0
+    gp[C.GP_TILE] = 1.0 if soil.tile_drainage else 0.0
+    gp[C.GP_DRAIN_DEPTH] = (
+        0.0 if soil.drain_depth is None else float(soil.drain_depth))
+    gp[C.GP_DRAIN_TARGET] = (
+        np.nan if soil.drain_target is None else float(soil.drain_target))
+    gp[C.GP_DRAIN_COEFF] = float(soil.drain_coeff)
+    return gp
+
+
+def default_groundwater_params() -> np.ndarray:
+    """No water table and tile drainage off. Matches ``GroundWater()``."""
+    from aquacrop import GroundWater, Soil
+
+    return groundwater_params_array(GroundWater(), Soil("SandyLoam"))
+
+
+def groundwater_depth_series(time_index, groundwater) -> np.ndarray | None:
+    """Daily water-table depth (m) for ``time_index``.
+
+    ``None`` when the water table is off. One observation is constant.
+    ``Constant`` holds each depth until the next observation, and the
+    first depth also covers the days before it. ``Variable`` linearly
+    interpolates between observations. This is
+    ``read_groundwater_table``.
+    """
+    if groundwater is None or str(groundwater.water_table).upper() != "Y":
+        return None
+    time_index = pd.DatetimeIndex(time_index)
+    dates = list(groundwater.dates)
+    values = [float(value) for value in groundwater.values]
+    if len(dates) == 0 or len(dates) != len(values):
+        raise ValueError("groundwater dates and values must be the same length")
+    observed = pd.DataFrame({
+        "Date": pd.DatetimeIndex(dates),
+        "Depth": values,
+    })
+    if len(observed) == 1:
+        return np.full(len(time_index), float(observed["Depth"].iloc[0]), np.float64)
+
+    method = groundwater.method
+    depth = pd.Series(np.nan, index=time_index, dtype=np.float64)
+    if method == "Constant":
+        for row in range(len(observed)):
+            date = observed.Date.iloc[row]
+            value = float(observed["Depth"].iloc[row])
+            depth.loc[depth.index >= date] = value
+            if row == 0:
+                depth.loc[depth.index <= date] = value
+        return depth.to_numpy(np.float64)
+    if method == "Variable":
+        for row in range(len(observed)):
+            depth.loc[observed.Date.iloc[row]] = float(observed["Depth"].iloc[row])
+        if len(depth) != len(time_index):
+            raise ValueError(
+                "a variable water table observation is not on the climate calendar")
+        return depth.interpolate().to_numpy(np.float64)
+    raise ValueError(f"unsupported groundwater method: {method!r}")
 
 
 # Cube layer name -> kernel slot.

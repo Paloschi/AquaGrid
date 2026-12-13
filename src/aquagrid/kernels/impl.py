@@ -10,7 +10,8 @@ Apache-2.0). Each function is a faithful scalar port of the corresponding
   constants in :mod:`aquagrid.kernels.constants`.
 
 Scope: one season per pixel, irrigation methods 0–5, bunds, mulches,
-runoff inhibition and a curve-number shift. No groundwater table.
+runoff inhibition, a curve-number shift, a water table (constant or a
+daily series) and tile drainage.
 CO2 adjustment is
 precomputed on the Python side. Calendar per pixel is computed inside
 the kernel from the pixel's own temperature series (GDD mode) starting
@@ -51,7 +52,7 @@ from aquagrid.kernels.constants import (
     CP_MAX_CANOPY_CD, CP_CANOPY_DEV_END_CD, CP_HI_END_CD,
     SP_CN, SP_ADJ_CN, SP_Z_CN, SP_Z_GERM, SP_Z_TOP,
     SP_EVAP_Z_MIN, SP_EVAP_Z_MAX, SP_REW, SP_KEX, SP_FWCC,
-    SP_F_WREL_EXP, SP_F_EVAP,
+    SP_F_WREL_EXP, SP_F_EVAP, SP_FSHAPE_CR,
     OF_STATUS, OF_DRY_YIELD, OF_FRESH_YIELD, OF_YIELD_POT, OF_BIOMASS,
     OF_BIOMASS_NS, OF_HI_ADJ, OF_DAP_END, OF_DAY_END, OF_CROP_MATURE,
     OF_CROP_DEAD, OF_GERMINATED, OF_MATURITY_CD, OF_IRR_CUM,
@@ -59,9 +60,11 @@ from aquagrid.kernels.constants import (
     IP_SMT0, IP_SMT1, IP_SMT2, IP_SMT3, IP_INTERVAL, IP_NET_IRR_SMT, IP_DEPTH,
     FP_BUNDS, FP_Z_BUND, FP_BUND_WATER, FP_MULCHES, FP_MULCH_PCT,
     FP_F_MULCH, FP_SR_INHB, FP_CN_ADJ_PCT,
+    GP_WATER_TABLE, GP_TILE, GP_DRAIN_DEPTH, GP_DRAIN_TARGET, GP_DRAIN_COEFF,
     OD_CANOPY_COVER, OD_BIOMASS, OD_Z_ROOT, OD_GDD_CUM, OD_ES, OD_TR, OD_WR,
     OD_IRR, OD_KSW_EXP, OD_KSW_STO, OD_KSW_SEN, OD_KSW_POL,
     OD_KST_POLH, OD_KST_POLC, OD_KS_COLD, OD_SURFACE_STORAGE, OD_RUNOFF,
+    OD_Z_GW, OD_CR, OD_GW_IN, OD_TILE_DRAIN,
     STATUS_OK, STATUS_NO_MATURITY_GDD, STATUS_TRUNCATED,
 )
 
@@ -654,7 +657,7 @@ def root_development(cp, ncomp, nlayer, dz, dzsum, th_fc, th_wp,
                      layer, penetrability,
                      dap, z_root, delayed_cds, gdd_cum, delayed_gdds,
                      tr_ratio, th, cc, cc_ns, germinated, r_cor, t_pot,
-                     gdd, growing_season):
+                     gdd, growing_season, z_gw, water_table):
     """Root zone expansion. Returns (z_root, r_cor)."""
     zroot_init = z_root * 1.0
 
@@ -785,6 +788,13 @@ def root_development(cp, ncomp, nlayer, dz, dzsum, th_fc, th_wp,
                     r_cor = 1.0
         else:
             r_cor = 1.0
+
+        # Roots do not grow below a water table. A table shallower than
+        # Zmin leaves the root at Zmin.
+        if (water_table != 0.0) and (z_gw > 0.0) and (z_root > z_gw):
+            z_root = z_gw
+            if z_root < cp[CP_ZMIN]:
+                z_root = cp[CP_ZMIN]
     else:
         z_root = 0.0
 
@@ -2457,24 +2467,209 @@ def irrigation(ip, schedule_depth, cp, ncomp, dz, dzsum,
 
 
 # --------------------------------------------------------------------------
+# groundwater table                    (solution/check_groundwater_table.py)
+# --------------------------------------------------------------------------
+
+@kernel
+def adjust_field_capacity(ncomp, dz, dzsum, th_fc, th_s, z_mid, z_gw,
+                          th_fc_adj):
+    """Adjusted field capacity under a water table. Returns 1 when the
+    table intersects the profile. ``z_mid`` is AquaCrop-OSPy's stored
+    midpoint, which is not refreshed when a compartment is thickened.
+    """
+    wt_in_soil = 0.0
+    if z_gw >= 0.0:
+        for ii in range(ncomp):
+            if z_mid[ii] >= z_gw:
+                wt_in_soil = 1.0
+                break
+
+    compi = ncomp - 1
+    while compi >= 0:
+        if th_fc[compi] <= 0.1:
+            xmax = 1.0
+        elif th_fc[compi] >= 0.3:
+            xmax = 2.0
+        else:
+            pf = 2.0 + 0.3 * (th_fc[compi] - 0.1) / 0.2
+            xmax = math.exp(pf * math.log(10.0)) / 100.0
+        zmid = z_mid[compi]
+        if (z_gw < 0.0) or ((z_gw - zmid) >= xmax):
+            for ii in range(compi + 1):
+                th_fc_adj[ii] = th_fc[ii]
+            compi = -1
+        else:
+            if th_fc[compi] >= th_s[compi]:
+                th_fc_adj[compi] = th_fc[compi]
+            elif zmid >= z_gw:
+                th_fc_adj[compi] = th_s[compi]
+            else:
+                dv = th_s[compi] - th_fc[compi]
+                dfc = (dv / (xmax * xmax)) * ((zmid - (z_gw - xmax)) ** 2)
+                th_fc_adj[compi] = th_fc[compi] + dfc
+            compi = compi - 1
+    return wt_in_soil
+
+
+# --------------------------------------------------------------------------
+# tile drainage                                   (solution/tile_drainage.py)
+# --------------------------------------------------------------------------
+
+@kernel
+def tile_drainage(ncomp, dz, th_fc, z_mid, th, drain_depth, drain_target,
+                  drain_coeff):
+    """Remove a fraction of the water above the target from compartments
+    whose midpoint is at or below ``drain_depth``. Returns lateral
+    outflow (mm). A NaN target means field capacity.
+    """
+    outflow = 0.0
+    for ii in range(ncomp):
+        if z_mid[ii] < drain_depth:
+            continue
+        if drain_target == drain_target:
+            target = drain_target
+        else:
+            target = th_fc[ii]
+        if th[ii] > target:
+            removed = drain_coeff * (th[ii] - target)
+            th[ii] = th[ii] - removed
+            outflow = outflow + removed * dz[ii] * 1000.0
+    return outflow
+
+
+# --------------------------------------------------------------------------
+# capillary rise                                 (solution/capillary_rise.py)
+# --------------------------------------------------------------------------
+
+@kernel
+def _max_capillary(ksat, acr, bcr, z_gw, z_bot_mid):
+    """Maximum capillary rise (mm) at one compartment midpoint."""
+    if (ksat > 0.0) and (z_gw > 0.0) and ((z_gw - z_bot_mid) < 4.0):
+        if z_bot_mid >= z_gw:
+            return 99.0
+        limit = math.exp((math.log(z_gw - z_bot_mid) - bcr) / acr)
+        if limit > 99.0:
+            return 99.0
+        return limit
+    return 0.0
+
+
+@kernel
+def capillary_rise(ncomp, dz, dzsum, th_wp, th_fc, th_fc_adj, ksat, acr, bcr,
+                   z_mid, th, flux_out, fshape_cr, z_gw, water_table):
+    """Upward flow from a water table. Updates ``th`` and returns the
+    total rise (mm). No water table leaves the profile unchanged.
+
+    AquaCrop-OSPy's loop over layers below the modelled profile never
+    runs: the bottom compartment's layer is already the last layer.
+    """
+    if water_table == 0.0:
+        return 0.0
+
+    z_bot = dzsum[ncomp - 1]
+    max_cr = _max_capillary(
+        ksat[ncomp - 1], acr[ncomp - 1], bcr[ncomp - 1], z_gw,
+        z_mid[ncomp - 1])
+    compi = ncomp - 1
+    risen = 0.0
+    while (
+        (round_half_even(max_cr * 1000.0) > 0.0)
+        and (compi > -1)
+        and (round_half_even(flux_out[compi] * 1000.0) == 0.0)
+    ):
+        if (th[compi] >= th_wp[compi]) and (fshape_cr > 0.0):
+            df = 1.0 - (
+                (
+                    (th[compi] - th_wp[compi])
+                    / (th_fc_adj[compi] - th_wp[compi])
+                ) ** fshape_cr
+            )
+            if df > 1.0:
+                df = 1.0
+            elif df < 0.0:
+                df = 0.0
+        else:
+            df = 1.0
+
+        th_thr = (th_wp[compi] + th_fc[compi]) / 2.0
+        if th[compi] < th_thr:
+            if (th[compi] <= th_wp[compi]) or (th_thr <= th_wp[compi]):
+                krel = 0.0
+            else:
+                krel = (th[compi] - th_wp[compi]) / (th_thr - th_wp[compi])
+        else:
+            krel = 1.0
+
+        dth = roundn(th_fc_adj[compi] - th[compi], 4)
+        if (dth > 0.0) and ((z_bot - dz[compi] / 2.0) < z_gw):
+            dth_max = krel * df * max_cr / (1000.0 * dz[compi])
+            if dth >= dth_max:
+                th[compi] = th[compi] + dth_max
+                cr_comp = dth_max * 1000.0 * dz[compi]
+                max_cr = 0.0
+            else:
+                th[compi] = th_fc_adj[compi]
+                cr_comp = dth * 1000.0 * dz[compi]
+                max_cr = (krel * max_cr) - cr_comp
+            risen = risen + cr_comp
+
+        z_bot = z_bot - dz[compi]
+        compi = compi - 1
+        if compi > -1:
+            z_bot_mid = z_bot - (dz[compi] / 2.0)
+            limit = _max_capillary(
+                ksat[compi], acr[compi], bcr[compi], z_gw, z_bot_mid)
+            if max_cr > limit:
+                max_cr = limit
+    return risen
+
+
+# --------------------------------------------------------------------------
+# groundwater inflow                           (solution/groundwater_inflow.py)
+# --------------------------------------------------------------------------
+
+@kernel
+def groundwater_inflow(ncomp, dz, th_s, z_mid, th, wt_in_soil, z_gw):
+    """Fill compartments at and below the water table to saturation.
+    Returns the inflow (mm). Nothing changes when the table is absent.
+    """
+    inflow = 0.0
+    if wt_in_soil == 0.0:
+        return inflow
+    idx = ncomp
+    for ii in range(ncomp):
+        if z_mid[ii] >= z_gw:
+            idx = ii
+            break
+    for ii in range(idx, ncomp):
+        if th[ii] < th_s[ii]:
+            dth = th_s[ii] - th[ii]
+            th[ii] = th_s[ii]
+            inflow = inflow + (dth * 1000.0 * dz[ii])
+    return inflow
+
+
+# --------------------------------------------------------------------------
 # full season for one pixel      (orchestration of timestep/run_single_...)
 # --------------------------------------------------------------------------
 
 @kernel
 def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
-              cp, sp, ip, fp, schedule, ncomp, nlayer,
-              dz, dzsum, th_fc, th_s, th_wp, th_dry, ksat, tau,
-              layer, penetrability, th_init,
-              th, thnew, flux_out, aer_days_comp,
+              cp, sp, ip, fp, gp, schedule, z_gw2d, ncomp, nlayer,
+              dz, dzsum, z_mid, th_fc, th_s, th_wp, th_dry, ksat, tau,
+              acr, bcr, layer, penetrability, th_init,
+              th, thnew, flux_out, aer_days_comp, th_fc_adj,
               evap_time_steps, max_season_days,
               out_final, save_daily, out_daily):
     """Run one AquaCrop season for pixel ``p``.
 
-    Weather and ``schedule`` arrays are (time, npixel). ``schedule`` is
-    read only when the irrigation method is 3. Profile arrays are 1-D
-    per-profile views; ``th``/``thnew``/``flux_out``/``aer_days_comp`` are
-    1-D per-pixel scratch views. Results are written to
-    ``out_final[p, :]`` and, if ``save_daily``, to ``out_daily[:, t, p]``.
+    Weather, ``schedule`` and ``z_gw2d`` are (time, npixel). ``schedule``
+    is read only when the irrigation method is 3. ``z_gw2d`` is the
+    water-table depth (m) and is read only when the water table is on.
+    Profile arrays are 1-D per-profile views; ``th``/``thnew``/
+    ``flux_out``/``aer_days_comp``/``th_fc_adj`` are 1-D per-pixel scratch
+    views. Results are written to ``out_final[p, :]`` and, if
+    ``save_daily``, to ``out_daily[:, t, p]``.
     """
     # ----- per-pixel crop calendar ------------------------------------
     (cal_ok, maturity_cd, max_canopy_cd, canopy_dev_end_cd,
@@ -2500,9 +2695,36 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
     canopy_dev_end = cp[CP_CANOPY_DEV_END]
 
     # ----- initial conditions (season start; off_season=False) ---------
+    water_table = gp[GP_WATER_TABLE]
     for ii in range(ncomp):
         th[ii] = th_init[ii]
         aer_days_comp[ii] = 0.0
+        th_fc_adj[ii] = th_fc[ii]
+    # Initial water under a water table matches read_model_initial_conditions:
+    # a field-capacity start becomes the adjusted field capacity, then
+    # compartments whose current midpoint is at or below the table are
+    # saturated. Presence uses the stored midpoint; the fill uses the
+    # midpoint of the thickened compartments.
+    if water_table != 0.0:
+        z0 = z_gw2d[plant_idx, p]
+        wt0 = adjust_field_capacity(
+            ncomp, dz, dzsum, th_fc, th_s, z_mid, z0, th_fc_adj)
+        is_fc = True
+        for ii in range(ncomp):
+            if th[ii] != th_fc[ii]:
+                is_fc = False
+                break
+        if is_fc:
+            for ii in range(ncomp):
+                th[ii] = roundn(th_fc_adj[ii], 3)
+        if wt0 != 0.0:
+            for ii in range(ncomp):
+                if ii == 0:
+                    top = 0.0
+                else:
+                    top = dzsum[ii - 1]
+                if (0.5 * (top + dzsum[ii])) >= z0:
+                    th[ii] = th_s[ii]
 
     dap = 0.0
     gdd_cum = 0.0
@@ -2582,6 +2804,18 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
 
         growing_season = True  # (mature/dead pixels break out below)
 
+        # 1. groundwater table. Absent: adjusted field capacity stays th_fc
+        # and the published depth is AquaCrop-OSPy's missing value.
+        if water_table != 0.0:
+            z_gw = z_gw2d[t, p]
+            wt_in_soil = adjust_field_capacity(
+                ncomp, dz, dzsum, th_fc, th_s, z_mid, z_gw, th_fc_adj)
+        else:
+            # check_groundwater_table returns None, which the flux table
+            # stores as NaN. -999 is only the initial condition.
+            z_gw = math.nan
+            wt_in_soil = 0.0
+
         # increment time counters
         dap = dap + 1
         gdd = growing_degree_day(
@@ -2593,17 +2827,26 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
         z_root, r_cor = root_development(
             cp, ncomp, nlayer, dz, dzsum, th_fc, th_wp, layer, penetrability,
             dap, z_root, delayed_cds, gdd_cum, delayed_gdds, tr_ratio, th,
-            cc, cc_ns, germinated, r_cor, t_pot, gdd, growing_season)
+            cc, cc_ns, germinated, r_cor, t_pot, gdd, growing_season,
+            z_gw, water_table)
 
         # 3. pre-irrigation (net irrigation, day 1 only)
         pre_irr = pre_irrigation(
             ip, ncomp, dz, dzsum, th_fc, th_wp, th,
             z_root, cp[CP_ZMIN], dap, growing_season)
 
-        # 4. drainage (th_fc_adj == th_fc: no groundwater table)
+        # 4. drainage
         deep_perc = drainage(
-            ncomp, dz, dzsum, th_fc, th_s, tau, ksat, th_fc, th, thnew,
+            ncomp, dz, dzsum, th_fc, th_s, tau, ksat, th_fc_adj, th, thnew,
             flux_out)
+
+        # 4b. tile drainage
+        if gp[GP_TILE] != 0.0:
+            tile_out = tile_drainage(
+                ncomp, dz, th_fc, z_mid, th, gp[GP_DRAIN_DEPTH],
+                gp[GP_DRAIN_TARGET], gp[GP_DRAIN_COEFF])
+        else:
+            tile_out = 0.0
 
         # 5. surface runoff
         runoff, infl, day_submerged = rainfall_partition(
@@ -2622,10 +2865,15 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
 
         # 7. infiltration
         surface_storage, deep_perc, runoff, infl = infiltration(
-            ncomp, dz, th_fc, th_s, tau, ksat, th_fc,
+            ncomp, dz, th_fc, th_s, tau, ksat, th_fc_adj,
             th, flux_out, infl, surface_storage, deep_perc, runoff,
             irr, ip[IP_APP_EFF], growing_season,
             fp[FP_BUNDS], fp[FP_Z_BUND])
+
+        # 8. capillary rise
+        cr = capillary_rise(
+            ncomp, dz, dzsum, th_wp, th_fc, th_fc_adj, ksat, acr, bcr,
+            z_mid, th, flux_out, sp[SP_FSHAPE_CR], z_gw, water_table)
 
         # 9. germination
         germinated, protected_seed, delayed_cds, delayed_gdds = germination(
@@ -2669,6 +2917,10 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
             r_cor, t_early_sen, surface_storage, day_submerged, aer_days,
             tr_ratio, et0, gdd, growing_season,
             layer, ip[IP_METHOD], ip[IP_NET_IRR_SMT], irr_net_cum)
+
+        # 14. groundwater inflow
+        gw_in = groundwater_inflow(
+            ncomp, dz, th_s, z_mid, th, wt_in_soil, z_gw)
 
         # 21. pre-irrigation counts toward the net total
         irr_net = irr_net + pre_irr
@@ -2728,6 +2980,10 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
             out_daily[OD_IRR, t, p] = irr_day
             out_daily[OD_SURFACE_STORAGE, t, p] = surface_storage
             out_daily[OD_RUNOFF, t, p] = runoff
+            out_daily[OD_Z_GW, t, p] = z_gw
+            out_daily[OD_CR, t, p] = cr
+            out_daily[OD_GW_IN, t, p] = gw_in
+            out_daily[OD_TILE_DRAIN, t, p] = tile_out
             out_daily[OD_KSW_EXP, t, p] = ksw_exp
             out_daily[OD_KSW_STO, t, p] = ksw_sto
             out_daily[OD_KSW_SEN, t, p] = ksw_sen

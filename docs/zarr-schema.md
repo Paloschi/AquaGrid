@@ -129,7 +129,17 @@ event. A non-finite cell is read as 0. The kernel indexes this series
 by the climate day, not by days after planting. Method 3 requires the
 schedule. Methods 0, 1, 2, 4 and 5 do not read it.
 
-No groundwater table. One season per pixel. The YAML `field` block
+One season per pixel. The YAML `groundwater` block carries a water
+table: one depth is constant, `method: constant` holds each depth until
+the next date, and `method: variable` interpolates between dates. The
+depth is metres. With the table on, field capacity is adjusted, roots
+stop at the table (and stay at least at `Zmin`), capillary rise follows
+infiltration, and groundwater inflow follows transpiration. `aCR` and
+`bCR` use the AquaCrop v7 soil-class formulas. `fshape_cr` is the
+capillary shape factor. The YAML `soil` block can turn on tile
+drainage: after drainage, compartments whose midpoint is at or below
+`drain_depth` lose `drain_coeff` of the water above `drain_target`
+(`null` means field capacity). That water is lateral outflow. The YAML `field` block
 carries bunds, mulches and runoff. Bunds pond water up to `z_bund`
 (stored in millimetres; the YAML height is metres). Initial
 `bund_water` (mm) is capped at that height and becomes the season's
@@ -143,7 +153,7 @@ antecedent-moisture adjustment.
 
 ## Outputs
 
-One season per pixel, no groundwater table. Irrigation follows the
+One season per pixel. Irrigation follows the
 method above; method 0 applies none.
 
 Final fields are `(y, x)`: `dry_yield`, `fresh_yield`, `yield_pot`
@@ -165,7 +175,10 @@ net irrigation (including day-1 pre-irrigation) for method 4.
 Optional daily fields are `(time, y, x)`, float32, in group `daily` of
 the same store: `canopy_cover` (-), `biomass` (g/m²), `z_root` (m),
 `gdd_cum` (°C day), `es` (mm), `tr` (mm), `wr` (mm), `irr` (mm),
-`surface_storage` (mm), `runoff` (mm). `surface_storage` is water
+`surface_storage` (mm), `runoff` (mm), `z_gw` (m), `cr` (mm),
+`gw_in` (mm), `tile_drain` (mm). `z_gw` is the water-table depth and
+is NaN when the table is off. `cr` is capillary rise, `gw_in` is
+groundwater inflow, and `tile_drain` is lateral outflow. `surface_storage` is water
 still ponded at the end of the day, after evaporation and
 transpiration; it stays 0 when bunds are off. `runoff` is that day's
 surface runoff. With bunds on, the curve-number split is skipped and

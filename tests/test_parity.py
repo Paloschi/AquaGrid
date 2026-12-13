@@ -16,6 +16,8 @@ from aquagrid.params import (
     default_field_params,
     default_irrigation_params,
     field_params_array,
+    groundwater_depth_series,
+    groundwater_params_array,
     initial_water_content,
     irrigation_params_array,
     soil_params,
@@ -169,7 +171,7 @@ class _StressTrace:
 
 def run_reference(weather_df: pd.DataFrame, crop_name: str, soil_name: str,
                   planting: str, *, crop=None, soil=None, initial_wc=None,
-                  irrigation=None, field=None):
+                  irrigation=None, field=None, groundwater=None):
     """Run original aquacrop from planting date to end of weather.
 
     ``crop`` / ``soil`` override the named presets so a raster profile or a
@@ -194,6 +196,7 @@ def run_reference(weather_df: pd.DataFrame, crop_name: str, soil_name: str,
         initial_water_content=initial_wc,
         irrigation_management=irrigation,
         field_management=field,
+        groundwater=groundwater,
     )
     trace = _StressTrace()
     trace.install()
@@ -225,6 +228,10 @@ def assert_ospy_parity(model, fin, daily, pixel: int = 0) -> None:
         (C.OD_IRR, flux["IrrDay"].to_numpy()[:n_days], 1e-12),
         (C.OD_SURFACE_STORAGE, flux["surface_storage"].to_numpy()[:n_days], 1e-12),
         (C.OD_RUNOFF, flux["Runoff"].to_numpy()[:n_days], 1e-12),
+        (C.OD_Z_GW, flux["z_gw"].to_numpy()[:n_days], 1e-12),
+        (C.OD_CR, flux["CR"].to_numpy()[:n_days], 1e-12),
+        (C.OD_GW_IN, flux["GwIn"].to_numpy()[:n_days], 1e-12),
+        (C.OD_TILE_DRAIN, flux["TileDrain"].to_numpy()[:n_days], 1e-12),
         (C.OD_KSW_EXP, np.asarray(model._stress.ksw_exp[:n_days]), 1e-12),
         (C.OD_KSW_SEN, np.asarray(model._stress.ksw_sen[:n_days]), 1e-12),
         (C.OD_KSW_STO, np.asarray(model._stress.ksw_sto[:n_days]), 1e-12),
@@ -235,7 +242,8 @@ def assert_ospy_parity(model, fin, daily, pixel: int = 0) -> None:
     )
     for od, ref, atol in daily_pairs:
         np.testing.assert_allclose(
-            daily[od, :n_days, pixel], ref, rtol=1e-12, atol=atol)
+            daily[od, :n_days, pixel], ref, rtol=1e-12, atol=atol,
+            equal_nan=True)
 
     stats = model._outputs.final_stats
     finals = (
@@ -255,7 +263,8 @@ def assert_ospy_parity(model, fin, daily, pixel: int = 0) -> None:
 
 def run_grid_kernel(weather_df: pd.DataFrame, crop_name: str, soil_name: str,
                     planting: str, *, irrigation=None, schedule=None,
-                    initial_wc: str = "FC", field=None, backend: str = "cpu"):
+                    initial_wc: str = "FC", field=None, groundwater=None,
+                    soil=None, backend: str = "cpu"):
     """Run AquaGrid kernels for a single pixel starting at ``planting``."""
     start = pd.Timestamp(planting)
     plant_idx = int((weather_df.Date == start).idxmax())
@@ -264,7 +273,8 @@ def run_grid_kernel(weather_df: pd.DataFrame, crop_name: str, soil_name: str,
     nt = len(sub)
 
     crop = Crop(crop_name, planting_date=start.strftime("%m/%d"))
-    soil = Soil(soil_name)
+    if soil is None:
+        soil = Soil(soil_name)
     co2 = co2_concentration_for_year(start.year)
     cp = crop_params_array(crop, co2_conc=co2)
     sp, prof = soil_params(soil, zmax=crop.Zmax)
@@ -277,6 +287,8 @@ def run_grid_kernel(weather_df: pd.DataFrame, crop_name: str, soil_name: str,
         fp = default_field_params()
     else:
         fp = field_params_array(field)
+    gp = groundwater_params_array(groundwater, soil)
+    series = groundwater_depth_series(sub.Date, groundwater)
 
     fin, daily = run_grid_arrays(
         tmin=sub.MinTemp.to_numpy()[:, None],
@@ -285,7 +297,7 @@ def run_grid_kernel(weather_df: pd.DataFrame, crop_name: str, soil_name: str,
         et0=sub.ReferenceET.to_numpy()[:, None],
         plant_idx=np.array([0], np.int64),
         cp=cp, sp=sp, profile=prof, th_init=thini,
-        ip=ip, fp=fp, schedule=schedule,
+        ip=ip, fp=fp, gp=gp, z_gw=series, schedule=schedule,
         save_daily=True, parallel=False, backend=backend,
     )
     return fin, daily, nt
@@ -430,3 +442,124 @@ def test_field_management_parity(weather_df, name, soil_name, options):
         assert managed > unmanaged
     else:
         assert managed < unmanaged
+
+
+def test_groundwater_depth_series_steps_and_interpolates():
+    """Constant holds a depth; variable fills the days between observations."""
+    from aquacrop import GroundWater
+
+    from aquagrid.params import groundwater_depth_series
+
+    index = pd.date_range("2019-05-01", periods=5, freq="D")
+    stepped = GroundWater(
+        "Y", "Constant", [index[1], index[3]], [1.0, 2.0])
+    assert list(groundwater_depth_series(index, stepped)) == [1.0, 1.0, 1.0, 2.0, 2.0]
+    varied = GroundWater(
+        "Y", "Variable", [index[0], index[4]], [1.0, 3.0])
+    series = groundwater_depth_series(index, varied)
+    assert series[0] == 1.0
+    assert series[2] == pytest.approx(2.0)
+    assert series[4] == 3.0
+    assert groundwater_depth_series(index, GroundWater()) is None
+
+
+def test_capillary_coefficients_match_ospy():
+    """v7 aCR and bCR follow Soil.add_capillary_rise_params."""
+    from aquagrid.params import profile_capillary
+
+    for name in ("SandyLoam", "Clay", "ClayLoam", "Loam", "Sand"):
+        soil = Soil(name)
+        soil.add_capillary_rise_params()
+        acr, bcr = profile_capillary(soil.profile)
+        np.testing.assert_allclose(acr, soil.profile.aCR.to_numpy(), rtol=0, atol=0)
+        np.testing.assert_allclose(bcr, soil.profile.bCR.to_numpy(), rtol=0, atol=0)
+
+
+def test_adjusted_field_capacity_matches_ospy():
+    """Field capacity under a water table uses the stored compartment midpoints."""
+    from aquacrop.entities.soilProfile import SoilProfile
+    from aquacrop.solution.check_groundwater_table import check_groundwater_table
+
+    from aquagrid.kernels.impl import adjust_field_capacity
+
+    crop = Crop("Maize", planting_date="05/15")
+    soil = Soil("SandyLoam")
+    _sp, prof = soil_params(soil, zmax=crop.Zmax)
+    n = len(prof["dz"])
+    ospy = SoilProfile(n)
+    ospy.zMid[:] = prof["z_mid"]
+    ospy.th_fc[:] = prof["th_fc"]
+    ospy.th_s[:] = prof["th_s"]
+    for depth in (0.4, 1.0, 3.0):
+        adjusted = np.zeros(n)
+        present = adjust_field_capacity(
+            n, prof["dz"], prof["dzsum"], prof["th_fc"], prof["th_s"],
+            prof["z_mid"], depth, adjusted)
+        ref, wt_ref, z_ref = check_groundwater_table(
+            ospy, -999.0, np.zeros(n), prof["th_fc"].copy(), 1, depth)
+        np.testing.assert_allclose(adjusted, ref, rtol=0, atol=0)
+        assert present == (1.0 if wt_ref else 0.0)
+        assert z_ref == depth
+
+
+GW_CASES = [
+    ("constant", "SandyLoam", 0.6, None),
+    ("step", "SandyLoam", None, "Constant"),
+    ("interp", "Clay", None, "Variable"),
+]
+
+
+@pytest.mark.parametrize("name,soil_name,depth,method", GW_CASES)
+def test_groundwater_parity(weather_df, name, soil_name, depth, method):
+    """Constant, stepwise and interpolated water tables match AquaCrop-OSPy."""
+    from aquacrop import GroundWater
+
+    planting = "2019/05/15"
+    start = pd.Timestamp(planting)
+    if name == "constant":
+        groundwater = GroundWater("Y", "Constant", [start], [depth])
+    else:
+        later = start + pd.Timedelta(days=60)
+        groundwater = GroundWater(
+            "Y", method, [start, later], [0.5, 1.4])
+    model = run_reference(
+        weather_df, "Maize", soil_name, planting, groundwater=groundwater)
+    fin, daily, _nt = run_grid_kernel(
+        weather_df, "Maize", soil_name, planting, groundwater=groundwater)
+    assert_ospy_parity(model, fin, daily)
+    flux = model._outputs.water_flux
+    assert float(np.nansum(np.abs(flux["CR"].to_numpy()))) > 0.0 or float(
+        np.nansum(flux["GwIn"].to_numpy())) > 0.0
+    if name == "interp":
+        assert daily[C.OD_Z_GW, 30, 0] == pytest.approx(0.5 + 0.9 * 30 / 60)
+    if name == "step":
+        assert daily[C.OD_Z_GW, 30, 0] == 0.5
+        assert daily[C.OD_Z_GW, 70, 0] == 1.4
+
+
+def test_tile_drainage_parity(weather_df):
+    """Tile drains remove water left above the target after drainage."""
+    planting = "2019/06/01"
+    soil = Soil(
+        "Clay", tile_drainage=True, drain_depth=0.4,
+        drain_target=0.20, drain_coeff=0.5)
+    initial = InitialWaterContent(value=["SAT"])
+    model = run_reference(
+        weather_df, "Maize", "Clay", planting, soil=soil, initial_wc=initial)
+    fin, daily, _nt = run_grid_kernel(
+        weather_df, "Maize", "Clay", planting, soil=soil, initial_wc="SAT")
+    assert_ospy_parity(model, fin, daily)
+    assert float(model._outputs.water_flux["TileDrain"].sum()) > 0.0
+
+
+def test_water_table_off_keeps_the_missing_depth(weather_df):
+    """Rainfed runs still publish -999 and zero groundwater fluxes."""
+    model = run_reference(weather_df, "Maize", "SandyLoam", "2019/05/15")
+    fin, daily, _nt = run_grid_kernel(
+        weather_df, "Maize", "SandyLoam", "2019/05/15")
+    assert_ospy_parity(model, fin, daily)
+    n_days = int(fin[0, C.OF_DAY_END]) + 1
+    assert np.all(np.isnan(daily[C.OD_Z_GW, :n_days, 0]))
+    assert np.all(daily[C.OD_CR, :n_days, 0] == 0.0)
+    assert np.all(daily[C.OD_GW_IN, :n_days, 0] == 0.0)
+    assert np.all(daily[C.OD_TILE_DRAIN, :n_days, 0] == 0.0)

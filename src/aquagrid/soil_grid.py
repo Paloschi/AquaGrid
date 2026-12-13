@@ -6,6 +6,7 @@ import numpy as np
 
 from aquagrid.io.soil import SoilGrid
 from aquagrid.kernels import constants as C
+from aquagrid.params import capillary_coefficients
 
 DEPTH_THICKNESS_M = {
     "0-5": 0.05,
@@ -139,6 +140,7 @@ def _scalar_sp(npix: int, dz0: float) -> np.ndarray:
     sp[:, C.SP_FWCC] = 50.0
     sp[:, C.SP_F_WREL_EXP] = 0.4
     sp[:, C.SP_F_EVAP] = 4.0
+    sp[:, C.SP_FSHAPE_CR] = 16.0
     return sp
 
 
@@ -163,7 +165,9 @@ def _pack_profile(
     tau = tau_from_ksat(ksat_c)
     penetrability = np.full((npix, ncomp), 100.0, dtype=np.float64)
     dzsum = np.round(np.cumsum(dz), 2)
+    z_mid = dzsum - 0.5 * dz
     layer = (layer_idx + 1).astype(np.float64)
+    acr, bcr = capillary_coefficients(th_wp_c, th_fc_c, th_s_c, ksat_c)
 
     sp = _scalar_sp(npix, float(dz[0]))
     sp[:, C.SP_CN] = curve_number_from_ksat(ksat_c[:, 0])
@@ -172,12 +176,15 @@ def _pack_profile(
     profile = {
         "dz": np.ascontiguousarray(dz, np.float64),
         "dzsum": np.ascontiguousarray(dzsum, np.float64),
+        "z_mid": np.ascontiguousarray(z_mid, np.float64),
         "th_fc": th_fc_c,
         "th_s": th_s_c,
         "th_wp": th_wp_c,
         "th_dry": np.ascontiguousarray(th_dry, np.float64),
         "ksat": ksat_c,
         "tau": np.ascontiguousarray(tau, np.float64),
+        "acr": np.ascontiguousarray(acr, np.float64),
+        "bcr": np.ascontiguousarray(bcr, np.float64),
         "layer": np.ascontiguousarray(layer, np.float64),
         "penetrability": penetrability,
     }
