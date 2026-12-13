@@ -144,6 +144,7 @@ SP_KEX = _m()
 SP_FWCC = _m()
 SP_F_WREL_EXP = _m()
 SP_F_EVAP = _m()
+SP_FSHAPE_CR = _m()     # capillary-rise shape factor
 
 SP_N = next(_j)
 
@@ -188,6 +189,22 @@ FP_SR_INHB = _r()         # 1 when practices inhibit curve-number runoff
 FP_CN_ADJ_PCT = _r()      # percent shift of the curve number
 
 FP_N = next(_h)
+
+# ------------------------------------------------------- groundwater params
+_s = iter(range(20))
+
+
+def _t() -> int:
+    return next(_s)
+
+
+GP_WATER_TABLE = _t()    # 1 when a water table is present
+GP_TILE = _t()            # 1 when tile drainage is on
+GP_DRAIN_DEPTH = _t()     # drain depth (m); compartments at or below it
+GP_DRAIN_TARGET = _t()    # m3/m3; NaN means field capacity
+GP_DRAIN_COEFF = _t()     # fraction of the excess removed per day
+
+GP_N = next(_s)
 
 # ------------------------------------------------------------- final outputs
 _k = iter(range(50))
@@ -239,6 +256,10 @@ OD_KST_POLC = _p()      # cold stress on pollination
 OD_KS_COLD = _p()       # cold stress on transpiration
 OD_SURFACE_STORAGE = _p()  # mm ponded behind bunds at the end of the day
 OD_RUNOFF = _p()           # mm of surface runoff that day
+OD_Z_GW = _p()             # water-table depth (m); NaN when absent
+OD_CR = _p()               # capillary rise that day (mm)
+OD_GW_IN = _p()            # groundwater inflow that day (mm)
+OD_TILE_DRAIN = _p()       # lateral outflow from tile drains (mm)
 
 OD_N = next(_d)
 

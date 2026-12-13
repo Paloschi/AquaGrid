@@ -21,6 +21,7 @@ from aquagrid.params import (
     crop_params_array,
     default_irrigation_params,
     field_params_array,
+    groundwater_depth_series,
     initial_water_content,
     irrigation_params_array,
     soil_params,
@@ -51,6 +52,10 @@ DAILY_VARS = {
     "irr": C.OD_IRR,
     "surface_storage": C.OD_SURFACE_STORAGE,
     "runoff": C.OD_RUNOFF,
+    "z_gw": C.OD_Z_GW,
+    "cr": C.OD_CR,
+    "gw_in": C.OD_GW_IN,
+    "tile_drain": C.OD_TILE_DRAIN,
     "ksw_exp": C.OD_KSW_EXP,
     "ksw_sto": C.OD_KSW_STO,
     "ksw_sen": C.OD_KSW_SEN,
@@ -148,6 +153,9 @@ def run_grid(
     max_season_days: int = 400,
     ip: np.ndarray | None = None,
     fp: np.ndarray | None = None,
+    gp: np.ndarray | None = None,
+    groundwater=None,
+    fshape_cr: float | None = None,
     irrigation_zarr: str | Path | None = None,
     irrigation_schedule: str | Path | None = None,
 ) -> Path:
@@ -242,8 +250,11 @@ def run_grid(
     else:
         zmax = float(crop.Zmax)
 
+    z_gw = groundwater_depth_series(time, groundwater)
     if soil_grid is None:
         soil = Soil(soil_name)
+        if fshape_cr is not None:
+            soil.fshape_cr = float(fshape_cr)
         sp, prof = soil_params(soil, zmax=zmax)
         thini = initial_water_content(soil, initial_wc)
         soil_ctx = {"mode": "named", "sp": sp, "prof": prof, "thini": thini}
@@ -253,6 +264,7 @@ def run_grid(
             "grid": soil_grid,
             "zmax": zmax,
             "initial_wc": initial_wc,
+            "fshape_cr": fshape_cr,
         }
 
     if ip is None:
@@ -294,13 +306,13 @@ def run_grid(
         y1 = min(y0 + tile, ny)
         for x0 in range(0, nx, tile):
             x1 = min(x0 + tile, nx)
-            _run_tile(ds, plant_idx, cp, ip, fp, schedule, soil_ctx, time,
+            _run_tile(ds, plant_idx, cp, ip, fp, gp, z_gw, schedule, soil_ctx, time,
                       y0, y1, x0, x1, output, backend, save_daily,
                       parallel, evap_time_steps, max_season_days)
     return output
 
 
-def _run_tile(ds, plant_idx, cp, ip, fp, schedule, soil_ctx, time,
+def _run_tile(ds, plant_idx, cp, ip, fp, gp, z_gw, schedule, soil_ctx, time,
               y0, y1, x0, x1, output, backend, save_daily,
               parallel, evap_time_steps, max_season_days):
     tny, tnx = y1 - y0, x1 - x0
@@ -331,12 +343,16 @@ def _run_tile(ds, plant_idx, cp, ip, fp, schedule, soil_ctx, time,
             tile_soil, soil_ctx["zmax"], soil_ctx["initial_wc"])
         pidx = pidx.copy()
         pidx[~soil_ok] = -1
+        shape = soil_ctx.get("fshape_cr")
+        if shape is not None:
+            sp = sp.copy()
+            sp[:, C.SP_FSHAPE_CR] = float(shape)
 
     fin, daily = run_grid_arrays(
         tmin=weather["tmin"], tmax=weather["tmax"],
         prcp=weather["precip"], et0=weather["eto"],
         plant_idx=pidx, cp=cp, sp=sp, profile=prof, th_init=thini,
-        ip=ip, fp=fp, schedule=sched,
+        ip=ip, fp=fp, gp=gp, z_gw=z_gw, schedule=sched,
         backend=backend, save_daily=save_daily, parallel=parallel,
         evap_time_steps=evap_time_steps, max_season_days=max_season_days,
     )
@@ -397,6 +413,16 @@ def run_from_config(config: str | Path, backend: str | None = None) -> Path:
     - ``field.f_mulch`` (0.5) — evaporation reduction factor
     - ``field.sr_inhb`` (false) — inhibit curve-number runoff
     - ``field.curve_number_adj_pct`` (0) — percent shift of the curve number
+    - ``soil.fshape_cr`` (16) — capillary-rise shape factor
+    - ``soil.tile_drainage`` (false) — remove water above the drain target
+    - ``soil.drain_depth`` — depth (m) at and below which tile drains act
+    - ``soil.drain_target`` — water content (m3/m3); omitted means field capacity
+    - ``soil.drain_coeff`` (1) — fraction of the excess removed per day
+    - ``groundwater.water_table`` (false) — a water table is present
+    - ``groundwater.method`` (``constant``) — ``constant`` holds each depth
+      until the next date; ``variable`` interpolates between dates
+    - ``groundwater.dates`` — observation dates
+    - ``groundwater.values`` — water-table depth (m) on those dates
     - ``backend`` (``cpu``) — ``cpu`` or ``gpu``
     - ``options.save_daily`` (false), ``options.tile`` (128),
       ``options.parallel`` (true), ``options.evap_time_steps`` (20),
@@ -441,6 +467,28 @@ def run_from_config(config: str | Path, backend: str | None = None) -> Path:
         sr_inhb=bool(field_cfg.get("sr_inhb", False)),
         curve_number_adj_pct=float(field_cfg.get("curve_number_adj_pct", 0)),
     ))
+    from aquacrop import GroundWater
+
+    gw_cfg = cfg.get("groundwater") or {}
+    method = str(gw_cfg.get("method", "constant"))
+    if method.lower() == "constant":
+        method = "Constant"
+    elif method.lower() == "variable":
+        method = "Variable"
+    groundwater = GroundWater(
+        water_table="Y" if bool(gw_cfg.get("water_table", False)) else "N",
+        method=method,
+        dates=list(gw_cfg.get("dates") or []),
+        values=[float(value) for value in (gw_cfg.get("values") or [])],
+    )
+    target = soil_cfg.get("drain_target")
+    gp = np.zeros(C.GP_N, dtype=np.float64)
+    gp[C.GP_WATER_TABLE] = 1.0 if groundwater.water_table == "Y" else 0.0
+    gp[C.GP_TILE] = 1.0 if bool(soil_cfg.get("tile_drainage", False)) else 0.0
+    depth = soil_cfg.get("drain_depth")
+    gp[C.GP_DRAIN_DEPTH] = 0.0 if depth is None else float(depth)
+    gp[C.GP_DRAIN_TARGET] = np.nan if target is None else float(target)
+    gp[C.GP_DRAIN_COEFF] = float(soil_cfg.get("drain_coeff", 1.0))
     return run_grid(
         climate=cfg["climate"],
         sowing=cfg["sowing"],
@@ -461,6 +509,9 @@ def run_from_config(config: str | Path, backend: str | None = None) -> Path:
         max_season_days=int(opts.get("max_season_days", 400)),
         ip=ip,
         fp=fp,
+        gp=gp,
+        groundwater=groundwater,
+        fshape_cr=float(soil_cfg.get("fshape_cr", 16)),
         irrigation_zarr=irr_cfg.get("zarr"),
         irrigation_schedule=irr_cfg.get("schedule"),
     )

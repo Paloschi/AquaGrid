@@ -28,10 +28,10 @@ def _get_kernel():
 
     @cuda.jit
     def run_all(plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
-                cp, sp, ip, fp, schedule, ncomp, nlayer,
-                dz, dzsum, th_fc, th_s, th_wp, th_dry, ksat, tau,
-                layer, penetrability, th_init,
-                th2d, thnew2d, flux2d, aer2d,
+                cp, sp, ip, fp, gp, schedule, z_gw, ncomp, nlayer,
+                dz, dzsum, z_mid, th_fc, th_s, th_wp, th_dry, ksat, tau,
+                acr, bcr, layer, penetrability, th_init,
+                th2d, thnew2d, flux2d, aer2d, thfcadj2d,
                 evap_time_steps, max_season_days,
                 out_final, save_daily, out_daily):
         p = cuda.grid(1)
@@ -42,11 +42,12 @@ def _get_kernel():
             out_final[p, OF_STATUS] = STATUS_NOT_SIMULATED
         else:
             run_pixel(p, pi, nt, tmin2d, tmax2d, prcp2d, et02d,
-                      cp[p], sp[p], ip[p], fp[p], schedule, ncomp, nlayer,
-                      dz, dzsum, th_fc[p], th_s[p], th_wp[p], th_dry[p],
-                      ksat[p], tau[p],
+                      cp[p], sp[p], ip[p], fp[p], gp[p], schedule, z_gw,
+                      ncomp, nlayer,
+                      dz, dzsum, z_mid, th_fc[p], th_s[p], th_wp[p], th_dry[p],
+                      ksat[p], tau[p], acr[p], bcr[p],
                       layer, penetrability[p], th_init[p],
-                      th2d[p], thnew2d[p], flux2d[p], aer2d[p],
+                      th2d[p], thnew2d[p], flux2d[p], aer2d[p], thfcadj2d[p],
                       evap_time_steps, max_season_days,
                       out_final, save_daily, out_daily)
 
@@ -55,10 +56,10 @@ def _get_kernel():
 
 
 def run_gpu(plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
-            cp, sp, ip, fp, schedule, ncomp, nlayer,
-            dz, dzsum, th_fc, th_s, th_wp, th_dry, ksat, tau,
-            layer, penetrability, th_init,
-            th2d, thnew2d, flux2d, aer2d,
+            cp, sp, ip, fp, gp, schedule, z_gw, ncomp, nlayer,
+            dz, dzsum, z_mid, th_fc, th_s, th_wp, th_dry, ksat, tau,
+            acr, bcr, layer, penetrability, th_init,
+            th2d, thnew2d, flux2d, aer2d, thfcadj2d,
             evap_time_steps, max_season_days,
             out_final, save_daily, out_daily):
     """Device-transfer wrapper matching the CPU runner signature."""
@@ -75,10 +76,11 @@ def run_gpu(plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
     blocks = (npix + THREADS_PER_BLOCK - 1) // THREADS_PER_BLOCK
     kern[blocks, THREADS_PER_BLOCK](
         d(plant_idx), nt, d(tmin2d), d(tmax2d), d(prcp2d), d(et02d),
-        d(cp), d(sp), d(ip), d(fp), d(schedule), ncomp, nlayer,
-        d(dz), d(dzsum), d(th_fc), d(th_s), d(th_wp), d(th_dry),
-        d(ksat), d(tau), d(layer), d(penetrability), d(th_init),
-        d(th2d), d(thnew2d), d(flux2d), d(aer2d),
+        d(cp), d(sp), d(ip), d(fp), d(gp), d(schedule), d(z_gw),
+        ncomp, nlayer,
+        d(dz), d(dzsum), d(z_mid), d(th_fc), d(th_s), d(th_wp), d(th_dry),
+        d(ksat), d(tau), d(acr), d(bcr), d(layer), d(penetrability), d(th_init),
+        d(th2d), d(thnew2d), d(flux2d), d(aer2d), d(thfcadj2d),
         evap_time_steps, max_season_days,
         d_out_final, save_daily, d_out_daily,
     )

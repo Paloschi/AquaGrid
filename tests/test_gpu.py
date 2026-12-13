@@ -31,6 +31,7 @@ pytestmark = pytest.mark.skipif(
 
 from test_parity import (  # noqa: E402
     FIELD_CASES,
+    GW_CASES,
     IRRIGATION_CASES,
     _events_frame,
     assert_ospy_parity,
@@ -169,3 +170,42 @@ def test_gpu_field_management_matches_ospy(weather_df, name, soil_name, options)
         flux = model._outputs.water_flux
         assert float(flux["surface_storage"].max()) > 0.0
         assert float(flux["Runoff"].sum()) > 0.0
+
+
+@pytest.mark.parametrize("name,soil_name,depth,method", GW_CASES)
+def test_gpu_groundwater_matches_ospy(weather_df, name, soil_name, depth, method):
+    """Water-table cases match AquaCrop-OSPy on the CUDA kernel."""
+    from aquacrop import GroundWater
+
+    planting = "2019/05/15"
+    start = pd.Timestamp(planting)
+    if name == "constant":
+        groundwater = GroundWater("Y", "Constant", [start], [depth])
+    else:
+        later = start + pd.Timedelta(days=60)
+        groundwater = GroundWater("Y", method, [start, later], [0.5, 1.4])
+    model = run_reference(
+        weather_df, "Maize", soil_name, planting, groundwater=groundwater)
+    fin, daily, _nt = run_grid_kernel(
+        weather_df, "Maize", soil_name, planting,
+        groundwater=groundwater, backend="gpu")
+    assert_ospy_parity(model, fin, daily)
+
+
+def test_gpu_tile_drainage_matches_ospy(weather_df):
+    """Tile drainage matches AquaCrop-OSPy on the CUDA kernel."""
+    from aquacrop import InitialWaterContent, Soil
+
+    planting = "2019/06/01"
+    soil = Soil(
+        "Clay", tile_drainage=True, drain_depth=0.4,
+        drain_target=0.20, drain_coeff=0.5)
+    initial = InitialWaterContent(value=["SAT"])
+    model = run_reference(
+        weather_df, "Maize", "Clay", planting, soil=soil, initial_wc=initial)
+    fin, daily, _nt = run_grid_kernel(
+        weather_df, "Maize", "Clay", planting, soil=Soil(
+            "Clay", tile_drainage=True, drain_depth=0.4,
+            drain_target=0.20, drain_coeff=0.5),
+        initial_wc="SAT", backend="gpu")
+    assert_ospy_parity(model, fin, daily)

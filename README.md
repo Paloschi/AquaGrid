@@ -71,7 +71,8 @@ started in [CyMP](https://github.com/Paloschi/CyMP) (Unioeste-LEA).
 | Tests      | **pytest** 8 — Ubuntu & Windows, Python 3.11 / 3.12                        |
 
 **Current scope:** one season per pixel, irrigation methods 0–5 (0 is
-rainfed), bunds, mulches and runoff adjustments, no groundwater. Soil: a single AquaCrop preset **or** a
+rainfed), bunds, mulches, runoff adjustments, a water table and tile
+drainage. Soil: a single AquaCrop preset **or** a
 per-pixel zarr raster (HiHydroSoil hydraulics or sand/silt/clay
 texture).
 
@@ -164,6 +165,11 @@ soil:
   zarr: null                     # hydraulic or texture raster; null uses name
   ksat_unit: cm/d                # float hydraulic Ksat: cm/d or mm/d
   scale_factors: {}              # hydraulic only, e.g. {ksat: 10}; else ignored
+  fshape_cr: 16                  # capillary-rise shape factor
+  tile_drainage: false           # remove water above the drain target
+  drain_depth: null              # m; compartments at or below this depth
+  drain_target: null             # m3/m3; null means field capacity
+  drain_coeff: 1                 # fraction of the excess removed per day
 irrigation:
   method: 0                      # 0 rainfed | 1 SMT | 2 interval | 3 schedule | 4 net | 5 depth
   wet_surf: 100                  # soil surface wetted by irrigation (%)
@@ -185,6 +191,11 @@ field:
   f_mulch: 0.5                   # evaporation reduction factor of the mulch
   sr_inhb: false                 # inhibit curve-number runoff
   curve_number_adj_pct: 0        # percent shift applied before antecedent moisture
+groundwater:
+  water_table: false             # constant or daily water-table depth
+  method: constant               # constant holds each depth; variable interpolates
+  dates: []                      # observation dates
+  values: []                     # depth (m) on those dates
 
 backend: cpu                     # cpu | gpu
 options:
@@ -285,11 +296,10 @@ Details, units, and soil bands: [`docs/zarr-schema.md`](docs/zarr-schema.md).
 
 | Backend | Reference hardware | Throughput |
 | ------- | ------------------ | ---------- |
-| CPU (`njit` + `prange`) | Ryzen (all threads) | ~58k pixels/s |
-| GPU (`numba.cuda`) | RTX 3060 | ~61k pixels/s |
+| CPU (`njit` + `prange`) | Intel Core i7-13700 (all threads) | ~49k pixels/s |
+| GPU (`numba.cuda`) | RTX 3060 | ~43k pixels/s |
 
-One full season (540 days) per pixel. On larger grids the GPU scales better
-(climate transfer dominates on small grids).
+One full season (540 days) per pixel, with the water table and tile drains off.
 
 ---
 
@@ -337,7 +347,7 @@ If you use AquaGrid in research or operational work, please cite this repository
   title   = {AquaGrid: pixel-wise AquaCrop on rasters (Numba CPU/GPU)},
   year    = {2026},
   url     = {https://github.com/Paloschi/aquagrid},
-  version = {0.7.0}
+  version = {0.8.0}
 }
 ```
 
