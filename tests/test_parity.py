@@ -497,7 +497,8 @@ def test_adjusted_field_capacity_matches_ospy():
             prof["z_mid"], depth, adjusted)
         ref, wt_ref, z_ref = check_groundwater_table(
             ospy, -999.0, np.zeros(n), prof["th_fc"].copy(), 1, depth)
-        np.testing.assert_allclose(adjusted, ref, rtol=0, atol=0)
+        # glibc exp/log and NumPy differ by one ulp. Season parity stays 1e-12.
+        np.testing.assert_allclose(adjusted, ref, rtol=0, atol=1e-15)
         assert present == (1.0 if wt_ref else 0.0)
         assert z_ref == depth
 
