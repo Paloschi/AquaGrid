@@ -259,7 +259,7 @@ aquagrid/
 ## Architecture
 
 <p align="center">
-<img src="docs/images/architecture.jpg" alt="AquaGrid architecture: climate, sowing and soil zarr in, tiled into crop and soil parameters, one AquaCrop simulation per pixel on Numba CPU or CUDA, written to a zarr output grid" width="920">
+<img src="docs/images/architecture.jpg" alt="AquaGrid v0.8.0 architecture: climate, sowing, soil with bunds and mulches, and irrigation with water table in; tiled into crop, soil and water-physics kernel arrays; one AquaCrop simulation per pixel on Numba CPU or CUDA with CPU/GPU parity; written to a zarr output grid with yield, biomass, status, irrigation, daily stress, bunds and mulches, and water table" width="920">
 </p>
 
 - `kernels/impl.py` — AquaCrop daily step ported to a common `njit` /
