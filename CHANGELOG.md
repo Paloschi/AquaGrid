@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Replace the README architecture diagram with the v0.8.0 figure covering irrigation, bunds, mulches, the water table, and tile drainage.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added
