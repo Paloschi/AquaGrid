@@ -268,3 +268,4 @@ STATUS_OK = 0.0               # maturity, canopy death, or max_season_days
 STATUS_NOT_SIMULATED = 1.0    # sowing <= 0, outside the climate time axis, or soil NaN
 STATUS_NO_MATURITY_GDD = 2.0  # CalendarType 2: GDD never strictly above maturity, or day 365 or later
 STATUS_TRUNCATED = 3.0        # ended before maturity, canopy death, or max_season_days
+STATUS_MISSING_WEATHER = 4.0  # non-finite weather needed by the calendar or daily simulation

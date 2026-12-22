@@ -65,7 +65,7 @@ from aquagrid.kernels.constants import (
     OD_IRR, OD_KSW_EXP, OD_KSW_STO, OD_KSW_SEN, OD_KSW_POL,
     OD_KST_POLH, OD_KST_POLC, OD_KS_COLD, OD_SURFACE_STORAGE, OD_RUNOFF,
     OD_Z_GW, OD_CR, OD_GW_IN, OD_TILE_DRAIN,
-    STATUS_OK, STATUS_NO_MATURITY_GDD, STATUS_TRUNCATED,
+    STATUS_OK, STATUS_NO_MATURITY_GDD, STATUS_TRUNCATED, STATUS_MISSING_WEATHER,
 )
 
 if "kernel" not in globals():  # plain import: no-op decorator (pure Python)
@@ -2251,12 +2251,12 @@ def compute_calendar_cds(cp, tmin2d, tmax2d, p, plant_idx, nt):
     """Per-pixel GDD-to-calendar-day conversions (CalendarType == 2),
     replicating aquacrop's reset_initial_conditions.
 
-    Returns (ok, maturity_cd, max_canopy_cd, canopy_dev_end_cd,
+    Returns (status, maturity_cd, max_canopy_cd, canopy_dev_end_cd,
     hi_start_cd, hi_end_cd, yld_form_cd, flowering_cd)."""
     if cp[CP_CALENDAR_TYPE] == 1:
         # all calendar-day values are weather-independent and prepared on
         # the Python side (see aquagrid.params)
-        return (True, cp[CP_MATURITY_CD], cp[CP_MAX_CANOPY_CD],
+        return (STATUS_OK, cp[CP_MATURITY_CD], cp[CP_MAX_CANOPY_CD],
                 cp[CP_CANOPY_DEV_END_CD], cp[CP_HI_START_CD],
                 cp[CP_HI_END_CD], cp[CP_YLD_FORM_CD], cp[CP_FLOWERING_CD])
 
@@ -2282,8 +2282,12 @@ def compute_calendar_cds(cp, tmin2d, tmax2d, p, plant_idx, nt):
     cd = 0.0
     for tt in range(plant_idx, nt):
         cd = cd + 1
+        temp_min = tmin2d[tt, p]
+        temp_max = tmax2d[tt, p]
+        if not (math.isfinite(temp_min) and math.isfinite(temp_max)):
+            return (STATUS_MISSING_WEATHER, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         gdd = growing_degree_day(
-            gdd_method, t_upp, t_base, tmax2d[tt, p], tmin2d[tt, p])
+            gdd_method, t_upp, t_base, temp_max, temp_min)
         gdd_cum = gdd_cum + gdd
         if (maturity_cd == 0) and (gdd_cum > maturity):
             maturity_cd = cd
@@ -2297,6 +2301,12 @@ def compute_calendar_cds(cp, tmin2d, tmax2d, p, plant_idx, nt):
             hi_end_cd = cd
         if (flowering_end_cd == 0) and (gdd_cum > flowering_end):
             flowering_end_cd = cd
+        # Later temperatures cannot change a completed or failed calendar.
+        if (maturity_cd and max_canopy_cd and canopy_dev_end_cd
+                and hi_start_cd and hi_end_cd and flowering_end_cd):
+            break
+        if maturity_cd == 0 and cd >= 364:
+            break
 
     # replicate pandas argmax semantics: never-crossed -> index 0 -> CD 1
     if max_canopy_cd == 0:
@@ -2310,9 +2320,9 @@ def compute_calendar_cds(cp, tmin2d, tmax2d, p, plant_idx, nt):
     if flowering_end_cd == 0:
         flowering_end_cd = 1.0
 
-    ok = True
+    status = STATUS_OK
     if (maturity_cd == 0) or (gdd_cum <= maturity) or (maturity_cd >= 365):
-        ok = False
+        status = STATUS_NO_MATURITY_GDD
         maturity_cd = 1.0
 
     yld_form_cd = hi_end_cd - hi_start_cd
@@ -2321,7 +2331,7 @@ def compute_calendar_cds(cp, tmin2d, tmax2d, p, plant_idx, nt):
     else:
         flowering_cd = -999.0
 
-    return (ok, maturity_cd, max_canopy_cd, canopy_dev_end_cd,
+    return (status, maturity_cd, max_canopy_cd, canopy_dev_end_cd,
             hi_start_cd, hi_end_cd, yld_form_cd, flowering_cd)
 
 
@@ -2672,12 +2682,12 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
     ``save_daily``, to ``out_daily[:, t, p]``.
     """
     # ----- per-pixel crop calendar ------------------------------------
-    (cal_ok, maturity_cd, max_canopy_cd, canopy_dev_end_cd,
+    (cal_status, maturity_cd, max_canopy_cd, canopy_dev_end_cd,
      hi_start_cd, hi_end_cd, yld_form_cd, flowering_cd) = (
         compute_calendar_cds(cp, tmin2d, tmax2d, p, plant_idx, nt))
 
-    if not cal_ok:
-        out_final[p, OF_STATUS] = STATUS_NO_MATURITY_GDD
+    if cal_status != STATUS_OK:
+        out_final[p, OF_STATUS] = cal_status
         return
 
     higc = calculate_higc(yld_form_cd, cp[CP_HI0], cp[CP_HI_INI])
@@ -2801,6 +2811,15 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
         temp_max = tmax2d[t, p]
         prcp = prcp2d[t, p]
         et0 = et02d[t, p]
+        if not (math.isfinite(temp_min) and math.isfinite(temp_max)
+                and math.isfinite(prcp) and math.isfinite(et0)):
+            out_final[p, OF_STATUS] = STATUS_MISSING_WEATHER
+            # Discard earlier days so the pixel has no partial season.
+            if save_daily:
+                for day in range(plant_idx, t):
+                    for field in range(out_daily.shape[0]):
+                        out_daily[field, day, p] = math.nan
+            return
 
         growing_season = True  # (mature/dead pixels break out below)
 
