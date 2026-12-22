@@ -184,3 +184,26 @@ def test_irrigation_schedule_schema(tmp_path):
 
     with pytest.raises(ValueError, match="does not match"):
         open_irrigation_schedule(tmp_path / "sched.zarr", 3, 2, 1)
+
+
+def test_irrigation_schedule_missing_coordinates(tmp_path):
+    from aquagrid.io import open_irrigation_schedule
+
+    time = pd.date_range("2019-05-01", periods=4)
+    climate = xr.Dataset(
+        {"eto": (("time", "y", "x"), np.ones((4, 2, 1)))},
+        coords={"time": time},
+    )
+    schedule = climate.rename(eto="depth")
+    path = tmp_path / "sched.zarr"
+    schedule.to_zarr(path)
+    got = open_irrigation_schedule(path, 4, 2, 1, climate=climate)
+    np.testing.assert_array_equal(got, schedule.depth.values)
+
+    labeled = climate.assign_coords(y=[0, 1])
+    with pytest.raises(ValueError, match="coordinate 'y'"):
+        open_irrigation_schedule(path, 4, 2, 1, climate=labeled)
+
+    schedule.drop_vars("time").to_zarr(path, mode="w")
+    with pytest.raises(ValueError, match="coordinate 'time'"):
+        open_irrigation_schedule(path, 4, 2, 1, climate=climate)

@@ -124,10 +124,12 @@ cell, keeps the YAML value. A NaN does not mask the pixel.
 | `depth` | constant daily depth (mm, method 5) |
 
 Method 3 reads a separate store: variable `depth` (mm), dims
-`(time, y, x)`, aligned to the climate grid. 0 is a day without an
-event. A non-finite cell is read as 0. The kernel indexes this series
-by the climate day, not by days after planting. Method 3 requires the
-schedule. Methods 0, 1, 2, 4 and 5 do not read it.
+`(time, y, x)`. `run_grid` requires matching dates and spatial coordinates
+in the same order. A spatial axis may be unlabeled if it is unlabeled in
+both stores. 0 is a day without an event. A non-finite cell is read as 0.
+The kernel indexes this series by the climate day, not by days after
+planting. Method 3 requires the schedule. Methods 0, 1, 2, 4 and 5 do
+not read it.
 
 One season per pixel. The YAML `groundwater` block carries a water
 table: one depth is constant, `method: constant` holds each depth until
