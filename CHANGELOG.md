@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-22
+
 ### Changed
 
 - Replace the README architecture diagram with the v0.8.0 figure covering irrigation, bunds, mulches, the water table, and tile drainage.
+
+### Fixed
+
+- Mark pixels that need a non-finite weather value with status 4. Other final fields stay 0 and daily outputs stay NaN.
 
 ## [0.8.0] - 2026-12-13
 
@@ -101,7 +107,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial AquaGrid package: zarr climate/sowing in, Numba CPU and GPU
   kernels, YAML CLI, and pytest suite with bit-exact AquaCrop-OSPy parity.
 
-[Unreleased]: https://github.com/Paloschi/aquagrid/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Paloschi/aquagrid/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/Paloschi/aquagrid/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Paloschi/aquagrid/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Paloschi/aquagrid/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Paloschi/aquagrid/compare/v0.5.0...v0.6.0

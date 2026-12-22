@@ -57,6 +57,35 @@ def test_output_daily_group(grid_run):
     assert np.isnan(cc[:, ym, xm]).all()    # masked pixel: all NaN
 
 
+@pytest.mark.parametrize("crop", ["Maize", "MaizeGDD"])
+def test_missing_weather_is_local_to_the_pixel(tmp_path, crop):
+    from aquagrid.io.synthetic import synthetic_sowing_grid, synthetic_weather_grid
+
+    climate = synthetic_weather_grid("2019-05-01", 210, 1, 7)
+    sow = synthetic_sowing_grid("2019-05-15", 1, 7, spread_days=0, mask_frac=0)
+    sow.values[0, 6] = 0
+    for x, name in enumerate(("tmin", "tmax", "precip", "eto")):
+        climate[name].values[34, 0, x] = np.nan
+        # Missing values outside the season and on a masked pixel.
+        climate[name].values[[0, -1], 0, 4] = np.nan
+        climate[name].values[:, 0, 6] = np.nan
+    climate.to_zarr(tmp_path / "climate.zarr")
+    sow.to_zarr(tmp_path / "sowing.zarr")
+
+    store = run_grid(
+        tmp_path / "climate.zarr", tmp_path / "sowing.zarr",
+        tmp_path / "output.zarr", crop, "SandyLoam", save_daily=True,
+    )
+    with xr.open_zarr(store) as final, xr.open_zarr(store, group="daily") as daily:
+        np.testing.assert_array_equal(final.status.values, [[4, 4, 4, 4, 0, 0, 1]])
+        assert (final.dry_yield.values[0, 4:6] > 0).all()
+        for name in final.data_vars:
+            if name != "status":
+                assert (final[name].values[0, :4] == 0).all()
+        for name in daily.data_vars:
+            assert np.isnan(daily[name].values[:, 0, :4]).all()
+
+
 def test_prange_grid_matches_single_pixel_bitwise(tmp_path):
     """The default grid path (prange) reproduces one pixel, bit for bit."""
     import inspect
