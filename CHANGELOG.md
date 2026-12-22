@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject method-3 irrigation schedules whose `time`, `y` or `x` coordinates do not match the climate grid. Equivalent floating labels still match.
+
 ## [0.8.1] - 2026-12-22
 
 ### Changed

@@ -207,3 +207,41 @@ def test_irrigation_schedule_missing_coordinates(tmp_path):
     schedule.drop_vars("time").to_zarr(path, mode="w")
     with pytest.raises(ValueError, match="coordinate 'time'"):
         open_irrigation_schedule(path, 4, 2, 1, climate=climate)
+
+
+def test_irrigation_schedule_accepts_equivalent_float_coordinates(tmp_path):
+    from aquagrid.io import open_irrigation_schedule
+
+    time = pd.date_range("2019-05-01", periods=4)
+    climate = xr.Dataset(
+        {"eto": (("time", "y", "x"), np.ones((4, 2, 1)))},
+        coords={
+            "time": time,
+            "y": np.array([-10.0, -9.9], dtype=np.float32),
+            "x": np.array([-50.0], dtype=np.float32),
+        },
+    )
+    schedule = xr.Dataset(
+        {"depth": (("time", "y", "x"), np.zeros((4, 2, 1)))},
+        coords={
+            "time": time,
+            "y": np.array([-10.0, -9.9], dtype=np.float64),
+            "x": np.array([-50.0], dtype=np.float64),
+        },
+    )
+    climate_path = tmp_path / "climate.zarr"
+    schedule_path = tmp_path / "sched.zarr"
+    climate.to_zarr(climate_path)
+    schedule.to_zarr(schedule_path)
+
+    with xr.open_zarr(climate_path, decode_timedelta=False) as climate_ds:
+        got = open_irrigation_schedule(
+            schedule_path, 4, 2, 1, climate=climate_ds)
+    np.testing.assert_array_equal(got, schedule.depth.values)
+
+    shifted = schedule.assign_coords(y=schedule.y + 0.1)
+    shifted.to_zarr(schedule_path, mode="w")
+    with xr.open_zarr(climate_path, decode_timedelta=False) as climate_ds:
+        with pytest.raises(ValueError, match="coordinate 'y'"):
+            open_irrigation_schedule(
+                schedule_path, 4, 2, 1, climate=climate_ds)
