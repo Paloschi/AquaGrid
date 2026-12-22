@@ -578,6 +578,30 @@ def test_irrigation_cube_and_schedule(tmp_path):
     assert daily_s.irr.values[0, 0, 0] == pytest.approx(0.0)
 
 
+@pytest.mark.parametrize("axis", ["time", "y", "x"])
+def test_irrigation_schedule_rejects_misaligned_coordinates(tmp_path, axis):
+    from aquacrop import IrrigationManagement
+    from aquagrid.params import irrigation_params_array
+
+    climate, sowing = generate_synthetic(tmp_path, ny=2, nx=2, days=60)
+    with open_climate(climate) as ds:
+        depth = xr.zeros_like(ds.precip).rename("depth")
+        if axis == "time":
+            depth = depth.assign_coords(time=ds.time + pd.Timedelta(days=1))
+        else:
+            depth = depth.isel({axis: slice(None, None, -1)})
+        depth.to_dataset().to_zarr(tmp_path / "schedule.zarr")
+
+    output = tmp_path / "output.zarr"
+    with pytest.raises(ValueError, match=f"irrigation schedule coordinate '{axis}'"):
+        run_grid(
+            climate, sowing, output, "Maize", "SandyLoam",
+            ip=irrigation_params_array(IrrigationManagement(3)),
+            irrigation_schedule=tmp_path / "schedule.zarr",
+        )
+    assert not output.exists()
+
+
 def test_schedule_array_shape_is_rejected():
     from aquacrop import Crop, Soil
 

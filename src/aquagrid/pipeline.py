@@ -288,7 +288,7 @@ def run_grid(
     ny, nx = sow_np.shape
     if irrigation_schedule is not None:
         schedule = open_irrigation_schedule(
-            irrigation_schedule, len(time), ny, nx)
+            irrigation_schedule, len(time), ny, nx, climate=ds)
     else:
         schedule = None
     methods = ip[:, :, C.IP_METHOD] if ip.ndim == 3 else ip[C.IP_METHOD]

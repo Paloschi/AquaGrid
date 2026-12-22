@@ -15,6 +15,28 @@ CLIMATE_VARS = ("tmin", "tmax", "precip", "eto")
 CLIMATE_DIMS = ("time", "y", "x")
 
 
+def _coordinate_values_match(axis: str, left, right) -> bool:
+    """True when two coordinate axes have the same labels in the same order."""
+    a = np.asarray(left)
+    b = np.asarray(right)
+    if a.shape != b.shape:
+        return False
+    if axis == "time":
+        return bool(np.array_equal(a, b))
+    a_float = np.issubdtype(a.dtype, np.floating)
+    b_float = np.issubdtype(b.dtype, np.floating)
+    if not (a_float or b_float):
+        return bool(np.array_equal(a, b))
+    aa = a.astype(np.float64, copy=False)
+    bb = b.astype(np.float64, copy=False)
+    # float32 labels such as 0.1° do not round-trip through float64.
+    if a.dtype == np.float32 or b.dtype == np.float32:
+        return bool(np.array_equal(aa.astype(np.float32), bb.astype(np.float32)))
+    if a_float and b_float:
+        return bool(np.array_equal(aa, bb))
+    return bool(np.allclose(aa, bb, rtol=0.0, atol=0.0, equal_nan=True))
+
+
 def validate_climate(ds: xr.Dataset) -> None:
     """Raise ``ValueError`` if ``ds`` does not follow the climate schema."""
     for var in CLIMATE_VARS:
@@ -76,12 +98,16 @@ def sowing_to_plant_idx(sowing: np.ndarray,
     return out
 
 
-def open_irrigation_schedule(store: str | Path, n_time: int, ny: int,
-                             nx: int) -> np.ndarray:
+def open_irrigation_schedule(
+    store: str | Path, n_time: int, ny: int, nx: int, *,
+    climate: xr.Dataset | None = None,
+) -> np.ndarray:
     """Open a method-3 irrigation schedule.
 
     Variable ``depth`` (mm) with dims ``(time, y, x)``, aligned to the
-    climate grid. Non-finite cells become 0 (no event).
+    climate grid. Pass ``climate`` to check coordinate values and order.
+    Equivalent floating labels, including ``float32`` vs ``float64``, match.
+    Non-finite cells become 0 (no event).
     """
     ds = xr.open_zarr(store, decode_timedelta=False)
     if "depth" not in ds:
@@ -95,5 +121,15 @@ def open_irrigation_schedule(store: str | Path, n_time: int, ny: int,
         raise ValueError(
             f"irrigation schedule shape {got} does not match climate "
             f"({n_time}, {ny}, {nx})")
+    if climate is not None:
+        for axis in CLIMATE_DIMS:
+            if (axis != "time" and axis not in da.coords
+                    and axis not in climate.coords):
+                continue
+            if (axis not in da.coords or axis not in climate.coords
+                    or not _coordinate_values_match(
+                        axis, da[axis].values, climate[axis].values)):
+                raise ValueError(
+                    f"irrigation schedule coordinate {axis!r} does not match climate")
     arr = np.asarray(da.values, np.float64)
     return np.where(np.isfinite(arr), arr, 0.0)
