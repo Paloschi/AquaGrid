@@ -205,6 +205,8 @@ def run_grid(
     (``CalendarType`` 1) keeps the calendar prepared in Python. Other
     final fields stay 0. Status 3: the climate series ended before
     maturity, canopy death, or the ``max_season_days`` cap.
+    Status 4: non-finite weather needed by the GDD calendar or daily
+    simulation. Other final fields stay 0 and all daily fields are NaN.
     """
     from aquacrop import Crop, Soil
 

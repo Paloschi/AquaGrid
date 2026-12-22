@@ -17,6 +17,10 @@ Store with dims `(time, y, x)` and variables:
 | `eto`    | mm   | reference evapotranspiration   |
 
 - coord `time`: `datetime64`, daily and gap-free.
+- Weather values must be finite on simulated days. A GDD calendar also
+  needs finite temperatures from sowing until its dates are determined,
+  even if the daily simulation ends earlier. Missing values outside these
+  periods are ignored.
 - recommended dtype `float32`; the driver converts to `float64` in the kernel.
 - recommended chunks `(time=-1, y=256, x=256)`: the simulation is sequential
   in time and parallel in space, so the full time axis stays in the chunk.
@@ -171,6 +175,7 @@ net irrigation (including day-1 pre-irrigation) for method 4.
 | 1 | Not simulated: sowing is `<= 0`, the sowing date falls outside the climate `time` axis, or the soil pixel is NaN. Other final fields stay 0. |
 | 2 | GDD calendar was not built (`CalendarType` 2). Growing degree-days never rise strictly above maturity, or that crossing falls on day 365 or later of the season. A calendar-day crop (`CalendarType` 1) keeps the calendar prepared in Python. Other final fields stay 0. |
 | 3 | The climate series ended before maturity, canopy death, or the `max_season_days` cap. Final fields hold the season accumulated through the last climate day. |
+| 4 | A non-finite weather value (NaN or infinity) was needed by the GDD calendar or daily simulation. Other final fields stay 0. |
 
 Optional daily fields are `(time, y, x)`, float32, in group `daily` of
 the same store: `canopy_cover` (-), `biomass` (g/m²), `z_root` (m),
@@ -198,4 +203,4 @@ dimensionless, from 0 to 1, where 1 is no stress:
 The four water-stress coefficients are not one snapshot. Soil water
 changes between canopy growth, transpiration and harvest index, and each
 value is the coefficient that step used. A day outside that pixel's
-season is `NaN`. A pixel with status 1 or 2 is `NaN` on every day.
+season is `NaN`. A pixel with status 1, 2 or 4 is `NaN` on every day.

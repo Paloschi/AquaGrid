@@ -135,11 +135,12 @@ def _schema_status_rows() -> dict[str, str]:
 
 def test_schema_documents_status_codes():
     rows = _schema_status_rows()
-    assert set(rows) == {"0", "1", "2", "3"}
+    assert set(rows) == {"0", "1", "2", "3", "4"}
     assert "max_season_days" in rows["0"]
     assert "time" in rows["1"]
     assert "365" in rows["2"] and "CalendarType" in rows["2"]
     assert "ended before" in rows["3"] and "max_season_days" in rows["3"]
+    assert "non-finite weather" in rows["4"]
 
 
 # Words each surface must repeat for the branch the kernel actually takes.
@@ -148,6 +149,7 @@ _STATUS_FACTS = {
     "1": ("sowing", "<= 0", "time", "NaN"),
     "2": ("CalendarType", "365", "maturity"),
     "3": ("before", "maturity", "canopy", "max_season_days"),
+    "4": ("non-finite weather", "calendar", "daily"),
 }
 
 
@@ -247,6 +249,8 @@ def test_status_texts_match_the_kernel():
     )
     assert any(_assigns_name(node, "STATUS_TRUNCATED") for node in ast.walk(impl_tree))
     assert any(_assigns_name(node, "STATUS_NO_MATURITY_GDD") for node in ast.walk(impl_tree))
+    assert "STATUS_MISSING_WEATHER" in _names(calendar)
+    assert "STATUS_MISSING_WEATHER" in _names(_function(impl, "run_pixel"))
 
     for backend in ("cpu.py", "gpu.py"):
         tree = ast.parse(

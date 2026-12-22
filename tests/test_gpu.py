@@ -86,6 +86,28 @@ def grid_inputs(weather_df):
     )
 
 
+def test_missing_weather_gpu_matches_cpu(grid_inputs):
+    from aquacrop import Crop
+
+    from aquagrid.params import crop_params_array
+
+    crop = Crop("MaizeGDD", planting_date="05/15")
+    inputs = dict(grid_inputs, cp=crop_params_array(crop, co2_conc=410),
+                  max_season_days=10)
+    inputs["tmin"] = inputs["tmin"].copy()
+    inputs["et0"] = inputs["et0"].copy()
+    # Day 30 is needed for the GDD calendar only.
+    inputs["tmin"][30, 0] = -np.inf
+    inputs["et0"][30, 1] = np.nan
+    inputs["et0"][inputs["plant_idx"][2] + 5, 2] = np.inf
+    fin, daily = run_grid_arrays(backend="cpu", parallel=False, **inputs)
+    gpu_fin, gpu_daily = run_grid_arrays(backend="gpu", **inputs)
+    np.testing.assert_array_equal(fin[:4, C.OF_STATUS], [4, 0, 4, 1])
+    np.testing.assert_array_equal(gpu_fin[:, C.OF_STATUS], fin[:, C.OF_STATUS])
+    assert np.isnan(daily[:, :, [0, 2]]).all()
+    assert np.isnan(gpu_daily[:, :, [0, 2]]).all()
+
+
 def test_gpu_matches_cpu(grid_inputs):
     fin_cpu, day_cpu = run_grid_arrays(backend="cpu", parallel=False,
                                        **grid_inputs)
