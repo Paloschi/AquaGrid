@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-22
+
 ### Fixed
 
 - Reject method-3 irrigation schedules whose `time`, `y` or `x` coordinates do not match the climate grid. Equivalent floating labels still match.
@@ -111,7 +113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial AquaGrid package: zarr climate/sowing in, Numba CPU and GPU
   kernels, YAML CLI, and pytest suite with bit-exact AquaCrop-OSPy parity.
 
-[Unreleased]: https://github.com/Paloschi/aquagrid/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/Paloschi/aquagrid/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/Paloschi/aquagrid/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/Paloschi/aquagrid/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Paloschi/aquagrid/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Paloschi/aquagrid/compare/v0.6.0...v0.7.0
