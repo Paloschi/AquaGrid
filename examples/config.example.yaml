@@ -39,6 +39,27 @@ field:
   f_mulch: 0.5                   # evaporation reduction factor of the mulch
   sr_inhb: false                 # inhibit curve-number runoff
   curve_number_adj_pct: 0        # percent shift applied before antecedent moisture
+clock:
+  planting_date: null            # mm/dd; null keeps the YYYYDDD sowing raster
+  harvest_date: null             # mm/dd; null uses maturity plus 30 days
+  off_season: false              # keep the water balance between seasons
+  switch_gdd: 0                  # 1 converts a calendar-day crop to GDD mode
+  switch_gdd_type: mean          # mean | median across seasons
+  plant_trigger: false           # adaptive planting
+  plant_temp_thr: null           # degC; null leaves the temperature trigger off
+  plant_t_window: 5              # consecutive warm days
+  plant_rain_thr: null           # mm; null leaves the rain trigger off
+  plant_rain_window: 5           # days of accumulated rain
+  plant_max_delay: 60            # latest planting delay, days
+  fallow:
+    bunds: false
+    z_bund: 0
+    bund_water: 0
+    mulches: false
+    mulch_pct: 50
+    f_mulch: 0.5
+    sr_inhb: false
+    curve_number_adj_pct: 0
 groundwater:
   water_table: false             # constant or daily water-table depth
   method: constant               # constant holds each depth; variable interpolates

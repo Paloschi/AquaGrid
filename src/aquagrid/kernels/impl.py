@@ -9,9 +9,9 @@ Apache-2.0). Each function is a faithful scalar port of the corresponding
 * read crop/soil parameters from flat float64 arrays indexed by the
   constants in :mod:`aquagrid.kernels.constants`.
 
-Scope: one season per pixel, irrigation methods 0–5, bunds, mulches,
-runoff inhibition, a curve-number shift, a water table (constant or a
-daily series) and tile drainage.
+Scope: a one-season raster run, or a multi-season clock, irrigation
+methods 0–5, bunds, mulches, runoff inhibition, a curve-number shift,
+a water table (constant or a daily series) and tile drainage.
 CO2 adjustment is
 precomputed on the Python side. Calendar per pixel is computed inside
 the kernel from the pixel's own temperature series (GDD mode) starting
@@ -66,6 +66,8 @@ from aquagrid.kernels.constants import (
     OD_KST_POLH, OD_KST_POLC, OD_KS_COLD, OD_SURFACE_STORAGE, OD_RUNOFF,
     OD_Z_GW, OD_CR, OD_GW_IN, OD_TILE_DRAIN,
     STATUS_OK, STATUS_NO_MATURITY_GDD, STATUS_TRUNCATED, STATUS_MISSING_WEATHER,
+    NS_DRY_YIELD, NS_FRESH_YIELD, NS_YIELD_POT, NS_IRR_CUM,
+    NS_HARVEST_STEP, NS_HARVEST_DAY,
 )
 
 if "kernel" not in globals():  # plain import: no-op decorator (pure Python)
@@ -1310,7 +1312,8 @@ def soil_evaporation(sp, cp, ncomp, dz, dzsum, th_s, th_fc, th_wp, th_dry,
                      ccx_w, cc_adj, ccx_act, cc, premat_senes,
                      surface_storage, w_surf, evap_z, stage2, w_stage2,
                      th, et0, infl, prcp, irr, irr_method, wet_surf,
-                     growing_season, mulches, f_mulch, mulch_pct):
+                     growing_season, mulches, f_mulch, mulch_pct,
+                     off_season, time_step):
     """Daily soil evaporation.
 
     Mulches scale potential evaporation by
@@ -1321,9 +1324,9 @@ def soil_evaporation(sp, cp, ncomp, dz, dzsum, th_s, th_fc, th_wp, th_dry,
     kept. With mulches off the reduction is 1. Updates ``th`` in place.
     Returns (e_pot, stage2, w_stage2, w_surf, surface_storage, evap_z,
     es_act)."""
-    # prepare stage 2 (first day of simulation == first day of season here,
-    # matching aquacrop with off_season=False)
-    if (day_idx == 0) or (dap == 1):
+    # Stage 2 rearms on the first simulation day. With off-season off it
+    # also rearms on the first day of each season (dap == 1).
+    if (time_step == 0) or ((dap == 1) and (off_season == 0)):
         w_surf = 0.0
         evap_z = sp[SP_EVAP_Z_MIN]
         stage2 = True
@@ -2923,7 +2926,8 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
             delayed_gdds, senescence, ccx_w, cc_adj, ccx_act, cc,
             premat_senes, surface_storage, w_surf, evap_z, stage2,
             w_stage2, th, et0, infl, prcp, irr, ip[IP_METHOD], ip[IP_WET_SURF],
-            growing_season, fp[FP_MULCHES], fp[FP_F_MULCH], fp[FP_MULCH_PCT])
+            growing_season, fp[FP_MULCHES], fp[FP_F_MULCH], fp[FP_MULCH_PCT],
+            0, day_idx)
 
         # 13. crop transpiration
         (tr_act, tr_pot_ns, tr_pot0, age_days, age_days_ns, day_submerged,
@@ -3032,3 +3036,563 @@ def run_pixel(p, plant_idx, nt, tmin2d, tmax2d, prcp2d, et02d,
     out_final[p, OF_GERMINATED] = 1.0 if germinated else 0.0
     out_final[p, OF_MATURITY_CD] = maturity_cd
     out_final[p, OF_IRR_CUM] = irr_tot
+
+
+@kernel
+def adaptive_plant_index(nominal, nt, tmin2d, tmax2d, prcp2d, p,
+                         plant_trigger, plant_temp_thr, plant_t_window,
+                         plant_rain_thr, plant_rain_window, plant_max_delay):
+    """First day on or after ``nominal`` that meets the planting triggers.
+
+    Soil moisture does not move the date. With the trigger off, or with
+    neither a temperature nor a rain threshold, the nominal day stays.
+    """
+    if plant_trigger == 0:
+        return nominal
+    temp_on = plant_temp_thr == plant_temp_thr
+    rain_on = plant_rain_thr == plant_rain_thr
+    if (not temp_on) and (not rain_on):
+        return nominal
+    start = nominal
+    last = start + plant_max_delay
+    if last > nt - 1:
+        last = nt - 1
+    t_win = plant_t_window
+    rain_win = plant_rain_window
+    for i in range(start, last + 1):
+        ok = True
+        if temp_on:
+            lo = i - t_win + 1
+            if lo < start:
+                ok = False
+            else:
+                for k in range(lo, i + 1):
+                    tmean = (tmin2d[k, p] + tmax2d[k, p]) / 2.0
+                    if tmean < plant_temp_thr:
+                        ok = False
+                        break
+        if ok and rain_on:
+            lo = i - rain_win + 1
+            if lo < start:
+                lo = start
+            rain = 0.0
+            for k in range(lo, i + 1):
+                rain = rain + prcp2d[k, p]
+            if rain < plant_rain_thr:
+                ok = False
+        if ok:
+            return i
+    return last
+
+
+@kernel
+def load_season_water(ncomp, dz, dzsum, z_mid, th_fc, th_s, th, th_init,
+                      th_fc_adj, z_gw2d, water_table, day, p):
+    """Copy the configured initial water and apply the water table."""
+    for ii in range(ncomp):
+        th[ii] = th_init[ii]
+        th_fc_adj[ii] = th_fc[ii]
+    if water_table != 0.0:
+        z0 = z_gw2d[day, p]
+        wt0 = adjust_field_capacity(
+            ncomp, dz, dzsum, th_fc, th_s, z_mid, z0, th_fc_adj)
+        is_fc = True
+        for ii in range(ncomp):
+            if th[ii] != th_fc[ii]:
+                is_fc = False
+                break
+        if is_fc:
+            for ii in range(ncomp):
+                th[ii] = roundn(th_fc_adj[ii], 3)
+        if wt0 != 0.0:
+            for ii in range(ncomp):
+                if ii == 0:
+                    top = 0.0
+                else:
+                    top = dzsum[ii - 1]
+                if (0.5 * (top + dzsum[ii])) >= z0:
+                    th[ii] = th_s[ii]
+
+
+@kernel
+def run_pixel_clock(p, nt, tmin2d, tmax2d, prcp2d, et02d,
+                    cp, sp, ip, fp, fallow_fp, gp, schedule, z_gw2d,
+                    ncomp, nlayer,
+                    dz, dzsum, z_mid, th_fc, th_s, th_wp, th_dry, ksat, tau,
+                    acr, bcr, layer, penetrability, th_init,
+                    th, thnew, flux_out, aer_days_comp, th_fc_adj, th_start,
+                    cp_day, plant_work, harvest_work,
+                    fco2_day, co2_day,
+                    plant_idx_seasons, harvest_idx_seasons, n_seasons,
+                    off_season, plant_trigger, plant_temp_thr, plant_t_window,
+                    plant_rain_thr, plant_rain_window, plant_max_delay,
+                    evap_time_steps, out_final, save_daily, out_daily,
+                    season_out):
+    """Run every climate day for pixel ``p`` and write one record per season."""
+    water_table = gp[GP_WATER_TABLE]
+    for s in range(n_seasons):
+        plant_work[s] = plant_idx_seasons[s]
+        harvest_work[s] = harvest_idx_seasons[s]
+    plant_work[0] = adaptive_plant_index(
+        plant_work[0], nt, tmin2d, tmax2d, prcp2d, p,
+        plant_trigger, plant_temp_thr, plant_t_window,
+        plant_rain_thr, plant_rain_window, plant_max_delay)
+
+    load_season_water(
+        ncomp, dz, dzsum, z_mid, th_fc, th_s, th, th_init, th_fc_adj,
+        z_gw2d, water_table, 0, p)
+    for ii in range(ncomp):
+        th_start[ii] = th[ii]
+        aer_days_comp[ii] = 0.0
+
+    # season_counter uses the nominal first planting, before adaptive delay.
+    season = -1
+    if plant_idx_seasons[0] == 0:
+        season = 0
+    if season < 0:
+        surface_storage = initial_surface_storage(
+            fallow_fp[FP_BUNDS], fallow_fp[FP_Z_BUND], fallow_fp[FP_BUND_WATER])
+    else:
+        surface_storage = initial_surface_storage(
+            fp[FP_BUNDS], fp[FP_Z_BUND], fp[FP_BUND_WATER])
+    season_started = False
+
+    dap = 0.0
+    gdd_cum = 0.0
+    delayed_cds = 0.0
+    delayed_gdds = 0.0
+    age_days = 0.0
+    age_days_ns = 0.0
+    aer_days = 0.0
+    t_early_sen = 0.0
+    day_submerged = 0.0
+    e_pot = 0.0
+    t_pot = 0.0
+    pre_adj = False
+    crop_mature = False
+    crop_dead = False
+    germinated = False
+    premat_senes = False
+    yield_form = False
+    stage2 = False
+    protected_seed = False
+    f_pre = 1.0
+    f_post = 1.0
+    fpost_dwn = 1.0
+    fpost_upp = 1.0
+    f_pol = 0.0
+    s_cor1 = 0.0
+    s_cor2 = 0.0
+    hi_ref = 0.0
+    hi_final = cp[CP_HI0]
+    pct_lag_phase = 0.0
+    tr_ratio = 1.0
+    r_cor = 1.0
+    stage = 0.0
+    irr_cum = 0.0
+    irr_net_cum = 0.0
+    irr_tot = 0.0
+    cc = 0.0
+    cc_adj = 0.0
+    cc_ns = 0.0
+    cc_adj_ns = 0.0
+    biomass = 0.0
+    biomass_ns = 0.0
+    yield_pot = 0.0
+    hi = 0.0
+    hi_adj = 0.0
+    ccx_act = 0.0
+    ccx_act_ns = 0.0
+    ccx_w = 0.0
+    ccx_w_ns = 0.0
+    ccx_early_sen = 0.0
+    cc_prev = 0.0
+    cc0_adj = 0.0
+    dry_yield = 0.0
+    fresh_yield = 0.0
+    z_root = 0.0
+    w_surf = 0.0
+    evap_z = 0.0
+    w_stage2 = 0.0
+    harvest_flag = False
+    n_written = 0
+    status = STATUS_TRUNCATED
+    end_day = nt - 1
+    maturity_cd = cp[CP_MATURITY_CD]
+    max_canopy_cd = cp[CP_MAX_CANOPY_CD]
+    canopy_dev_end_cd = cp[CP_CANOPY_DEV_END_CD]
+    hi_start_cd = cp[CP_HI_START_CD]
+    hi_end_cd = cp[CP_HI_END_CD]
+    yld_form_cd = cp[CP_YLD_FORM_CD]
+    flowering_cd = cp[CP_FLOWERING_CD]
+    higc = calculate_higc(yld_form_cd, cp[CP_HI0], cp[CP_HI_INI])
+    t_lin_switch = 0.0
+    d_hi_linear = 0.0
+    senescence = cp[CP_SENESCENCE]
+    maturity_gdd = cp[CP_MATURITY]
+    canopy_dev_end = cp[CP_CANOPY_DEV_END]
+
+    t = 0
+    while t < nt:
+        if (season >= 0) and (t == plant_work[season]) and (not season_started):
+            for ii in range(ncomp):
+                aer_days_comp[ii] = 0.0
+            if (off_season == 0) and (season > 0 or plant_idx_seasons[0] != 0):
+                for ii in range(ncomp):
+                    th[ii] = th_start[ii]
+                surface_storage = initial_surface_storage(
+                    fp[FP_BUNDS], fp[FP_Z_BUND], fp[FP_BUND_WATER])
+            dap = 0.0
+            gdd_cum = 0.0
+            delayed_cds = 0.0
+            delayed_gdds = 0.0
+            age_days = 0.0
+            age_days_ns = 0.0
+            aer_days = 0.0
+            t_early_sen = 0.0
+            day_submerged = 0.0
+            pre_adj = False
+            crop_mature = False
+            crop_dead = False
+            germinated = False
+            premat_senes = False
+            yield_form = False
+            protected_seed = False
+            f_pre = 1.0
+            f_post = 1.0
+            fpost_dwn = 1.0
+            fpost_upp = 1.0
+            f_pol = 0.0
+            s_cor1 = 0.0
+            s_cor2 = 0.0
+            hi_ref = 0.0
+            hi_final = cp[CP_HI0]
+            pct_lag_phase = 0.0
+            tr_ratio = 1.0
+            r_cor = 1.0
+            stage = 0.0
+            irr_cum = 0.0
+            irr_net_cum = 0.0
+            irr_tot = 0.0
+            cc = 0.0
+            cc_adj = 0.0
+            cc_ns = 0.0
+            cc_adj_ns = 0.0
+            biomass = 0.0
+            biomass_ns = 0.0
+            yield_pot = 0.0
+            hi = 0.0
+            hi_adj = 0.0
+            ccx_act = 0.0
+            ccx_act_ns = 0.0
+            ccx_w = 0.0
+            ccx_w_ns = 0.0
+            ccx_early_sen = 0.0
+            cc_prev = 0.0
+            dry_yield = 0.0
+            fresh_yield = 0.0
+            z_root = 0.0
+            harvest_flag = False
+            cp[CP_F_CO2] = fco2_day[t]
+            cp[CP_CO2_CONC] = co2_day[t]
+            (cal_status, maturity_cd, max_canopy_cd, canopy_dev_end_cd,
+             hi_start_cd, hi_end_cd, yld_form_cd, flowering_cd) = (
+                compute_calendar_cds(cp, tmin2d, tmax2d, p, t, nt))
+            if cal_status != STATUS_OK:
+                out_final[p, OF_STATUS] = cal_status
+                return
+            higc = calculate_higc(yld_form_cd, cp[CP_HI0], cp[CP_HI_INI])
+            if cp[CP_CROP_TYPE] == 3:
+                t_lin_switch, d_hi_linear = calculate_hi_linear(
+                    yld_form_cd, cp[CP_HI_INI], cp[CP_HI0], higc)
+            else:
+                t_lin_switch = 0.0
+                d_hi_linear = 0.0
+            season_started = True
+
+        temp_min = tmin2d[t, p]
+        temp_max = tmax2d[t, p]
+        prcp = prcp2d[t, p]
+        et0 = et02d[t, p]
+        if not (math.isfinite(temp_min) and math.isfinite(temp_max)
+                and math.isfinite(prcp) and math.isfinite(et0)):
+            out_final[p, OF_STATUS] = STATUS_MISSING_WEATHER
+            if save_daily:
+                for day in range(nt):
+                    for field in range(out_daily.shape[0]):
+                        out_daily[field, day, p] = math.nan
+            return
+
+        growing_season = False
+        if season >= 0:
+            if ((t >= plant_work[season]) and (t <= harvest_work[season])
+                    and (not crop_mature) and (not crop_dead)):
+                growing_season = True
+
+        for ii in range(cp.shape[0]):
+            cp_day[ii] = cp[ii]
+        if season < 0:
+            cp_day[CP_ZMIN] = 0.3
+            cp_day[CP_AER] = 5.0
+
+        if growing_season:
+            day_fp_bunds = fp[FP_BUNDS]
+            day_fp_z = fp[FP_Z_BUND]
+            day_fp_sr = fp[FP_SR_INHB]
+            day_fp_cn = fp[FP_CN_ADJ_PCT]
+            day_fp_mulch = fp[FP_MULCHES]
+            day_fp_fmulch = fp[FP_F_MULCH]
+            day_fp_mpct = fp[FP_MULCH_PCT]
+        else:
+            day_fp_bunds = fallow_fp[FP_BUNDS]
+            day_fp_z = fallow_fp[FP_Z_BUND]
+            day_fp_sr = fallow_fp[FP_SR_INHB]
+            day_fp_cn = fallow_fp[FP_CN_ADJ_PCT]
+            day_fp_mulch = fallow_fp[FP_MULCHES]
+            day_fp_fmulch = fallow_fp[FP_F_MULCH]
+            day_fp_mpct = fallow_fp[FP_MULCH_PCT]
+
+        if water_table != 0.0:
+            z_gw = z_gw2d[t, p]
+            wt_in_soil = adjust_field_capacity(
+                ncomp, dz, dzsum, th_fc, th_s, z_mid, z_gw, th_fc_adj)
+        else:
+            z_gw = math.nan
+            wt_in_soil = 0.0
+
+        if growing_season:
+            dap = dap + 1.0
+            gdd = growing_degree_day(
+                cp_day[CP_GDD_METHOD], cp_day[CP_T_UPP], cp_day[CP_T_BASE],
+                temp_max, temp_min)
+            gdd_cum = gdd_cum + gdd
+        else:
+            dap = 0.0
+            gdd = 0.3
+            gdd_cum = 0.0
+
+        z_root, r_cor = root_development(
+            cp_day, ncomp, nlayer, dz, dzsum, th_fc, th_wp, layer, penetrability,
+            dap, z_root, delayed_cds, gdd_cum, delayed_gdds, tr_ratio, th,
+            cc, cc_ns, germinated, r_cor, t_pot, gdd, growing_season,
+            z_gw, water_table)
+
+        pre_irr = pre_irrigation(
+            ip, ncomp, dz, dzsum, th_fc, th_wp, th,
+            z_root, cp_day[CP_ZMIN], dap, growing_season)
+
+        deep_perc = drainage(
+            ncomp, dz, dzsum, th_fc, th_s, tau, ksat, th_fc_adj, th, thnew,
+            flux_out)
+
+        if gp[GP_TILE] != 0.0:
+            tile_out = tile_drainage(
+                ncomp, dz, th_fc, z_mid, th, gp[GP_DRAIN_DEPTH],
+                gp[GP_DRAIN_TARGET], gp[GP_DRAIN_COEFF])
+        else:
+            tile_out = 0.0
+
+        runoff, infl, day_submerged = rainfall_partition(
+            prcp, th, ncomp, dz, dzsum, th_fc, th_wp,
+            sp[SP_CN], sp[SP_ADJ_CN], sp[SP_Z_CN], day_submerged,
+            day_fp_bunds, day_fp_z, day_fp_sr, day_fp_cn)
+
+        sched_depth = 0.0
+        if ip[IP_METHOD] == 3.0:
+            sched_depth = schedule[t, p]
+        stage, irr_cum, irr = irrigation(
+            ip, sched_depth, cp_day, ncomp, dz, dzsum, th_s, th_fc, th_wp, th_dry,
+            sp[SP_Z_TOP], th, z_root, dap, stage, irr_cum,
+            e_pot, t_pot, prcp, runoff, growing_season)
+
+        surface_storage, deep_perc, runoff, infl = infiltration(
+            ncomp, dz, th_fc, th_s, tau, ksat, th_fc_adj,
+            th, flux_out, infl, surface_storage, deep_perc, runoff,
+            irr, ip[IP_APP_EFF], growing_season,
+            day_fp_bunds, day_fp_z)
+
+        cr = capillary_rise(
+            ncomp, dz, dzsum, th_wp, th_fc, th_fc_adj, ksat, acr, bcr,
+            z_mid, th, flux_out, sp[SP_FSHAPE_CR], z_gw, water_table)
+
+        germinated, protected_seed, delayed_cds, delayed_gdds = germination(
+            th, ncomp, dz, dzsum, th_fc, th_wp, sp[SP_Z_GERM],
+            cp_day[CP_GERM_THR], cp_day[CP_PLANT_METHOD] == 1, gdd, growing_season,
+            germinated, protected_seed, delayed_cds, delayed_gdds)
+
+        stage = growth_stage(
+            cp_day, dap, delayed_cds, gdd_cum, delayed_gdds, growing_season)
+
+        (cc, cc_ns, cc_adj, cc_adj_ns, ccx_act, ccx_act_ns, ccx_w,
+         ccx_w_ns, ccx_early_sen, cc0_adj, cc_prev, protected_seed,
+         premat_senes, t_early_sen, crop_dead, ksw_exp, ksw_sen) = canopy_cover(
+            cp_day, ncomp, dz, dzsum, th_s, th_fc, th_wp, th_dry, sp[SP_Z_TOP],
+            th, z_root, gdd, gdd_cum, dap, delayed_cds, delayed_gdds,
+            et0, growing_season, canopy_dev_end, senescence, maturity_gdd,
+            cc, cc_ns, cc_adj, cc_adj_ns, ccx_act, ccx_act_ns,
+            ccx_w, ccx_w_ns, ccx_early_sen, cc0_adj, protected_seed,
+            premat_senes, t_early_sen, crop_dead)
+
+        (e_pot, stage2, w_stage2, w_surf, surface_storage, evap_z,
+         es_act) = soil_evaporation(
+            sp, cp_day, ncomp, dz, dzsum, th_s, th_fc, th_wp, th_dry,
+            evap_time_steps, t, dap, delayed_cds, gdd_cum,
+            delayed_gdds, senescence, ccx_w, cc_adj, ccx_act, cc,
+            premat_senes, surface_storage, w_surf, evap_z, stage2,
+            w_stage2, th, et0, infl, prcp, irr, ip[IP_METHOD], ip[IP_WET_SURF],
+            growing_season, day_fp_mulch, day_fp_fmulch, day_fp_mpct,
+            off_season, t)
+
+        (tr_act, tr_pot_ns, tr_pot0, age_days, age_days_ns, day_submerged,
+         surface_storage, aer_days, tr_ratio, cc, t_pot,
+         irr_net, irr_net_cum, ksw_sto, ks_cold) = transpiration(
+            cp_day, ncomp, dz, dzsum, th_s, th_fc, th_wp, th_dry, sp[SP_Z_TOP],
+            th, aer_days_comp, max_canopy_cd,
+            dap, delayed_cds, age_days, age_days_ns,
+            ccx_w_ns, ccx_w, cc_adj, cc_adj_ns, cc_ns, cc, cc_prev, z_root,
+            r_cor, t_early_sen, surface_storage, day_submerged, aer_days,
+            tr_ratio, et0, gdd, growing_season,
+            layer, ip[IP_METHOD], ip[IP_NET_IRR_SMT], irr_net_cum)
+
+        gw_in = groundwater_inflow(
+            ncomp, dz, th_s, z_mid, th, wt_in_soil, z_gw)
+
+        irr_net = irr_net + pre_irr
+        irr_net_cum = irr_net_cum + pre_irr
+        if ip[IP_METHOD] == 4.0:
+            irr_day = irr_net
+            irr_tot = irr_net_cum
+        else:
+            irr_day = irr
+            irr_tot = irr_cum
+        if not growing_season:
+            irr_day = 0.0
+            irr_tot = 0.0
+
+        hi_ref, yield_form, pct_lag_phase, hi_final = hi_ref_current_day(
+            cp_day, hi_start_cd, yld_form_cd, higc, t_lin_switch, d_hi_linear,
+            hi_ref, hi_final, dap, delayed_cds, yield_form, pct_lag_phase,
+            cc, ccx_w, growing_season)
+
+        biomass, biomass_ns = biomass_accumulation(
+            cp_day, hi_start_cd, yld_form_cd, dap, delayed_cds, hi_ref,
+            pct_lag_phase, biomass, biomass_ns, tr_act, tr_pot_ns, et0,
+            growing_season)
+
+        (hi, hi_adj, pre_adj, f_pre, f_pol, s_cor1, s_cor2,
+         fpost_upp, fpost_dwn, f_post, ksw_pol, kst_polh, kst_polc) = harvest_index(
+            cp_day, ncomp, dz, dzsum, th_s, th_fc, th_wp, th_dry, sp[SP_Z_TOP],
+            th, z_root, t_early_sen, hi_start_cd, hi_end_cd, yld_form_cd,
+            flowering_cd, canopy_dev_end_cd, dap, delayed_cds, hi_ref,
+            yield_form, cc, biomass, biomass_ns, hi, hi_adj, pre_adj,
+            f_pre, f_pol, s_cor1, s_cor2, fpost_upp, fpost_dwn, f_post,
+            et0, temp_max, temp_min, growing_season)
+
+        if growing_season:
+            yield_pot = (biomass_ns / 100.0) * hi
+            dry_yield = (biomass / 100.0) * hi_adj
+            fresh_yield = dry_yield / (cp_day[CP_YLD_WC] / 100.0)
+            if ((cp_day[CP_CALENDAR_TYPE] == 1) and (dap >= maturity_cd)) or (
+                    (cp_day[CP_CALENDAR_TYPE] == 2) and (gdd_cum >= maturity_gdd)):
+                crop_mature = True
+        else:
+            dry_yield = 0.0
+            fresh_yield = 0.0
+
+        if save_daily:
+            (wr, _d1, _d2, _t1, _t2,
+             _a, _s, _f, _w, _dd, _ae) = root_zone_water(
+                z_root, th, ncomp, dz, dzsum, th_s, th_fc, th_wp, th_dry,
+                sp[SP_Z_TOP], cp_day[CP_ZMIN], cp_day[CP_AER])
+            out_daily[OD_CANOPY_COVER, t, p] = cc
+            out_daily[OD_BIOMASS, t, p] = biomass
+            out_daily[OD_Z_ROOT, t, p] = z_root
+            out_daily[OD_GDD_CUM, t, p] = gdd_cum
+            out_daily[OD_ES, t, p] = es_act
+            out_daily[OD_TR, t, p] = tr_act
+            out_daily[OD_WR, t, p] = wr
+            out_daily[OD_IRR, t, p] = irr_day
+            out_daily[OD_SURFACE_STORAGE, t, p] = surface_storage
+            out_daily[OD_RUNOFF, t, p] = runoff
+            out_daily[OD_Z_GW, t, p] = z_gw
+            out_daily[OD_CR, t, p] = cr
+            out_daily[OD_GW_IN, t, p] = gw_in
+            out_daily[OD_TILE_DRAIN, t, p] = tile_out
+            out_daily[OD_KSW_EXP, t, p] = ksw_exp
+            out_daily[OD_KSW_STO, t, p] = ksw_sto
+            out_daily[OD_KSW_SEN, t, p] = ksw_sen
+            out_daily[OD_KSW_POL, t, p] = ksw_pol
+            out_daily[OD_KST_POLH, t, p] = kst_polh
+            out_daily[OD_KST_POLC, t, p] = kst_polc
+            out_daily[OD_KS_COLD, t, p] = ks_cold
+
+        harvested_yield = dry_yield
+        harvested_fresh = fresh_yield
+        harvested_pot = yield_pot
+        harvested_irr = irr_tot
+
+        if (season >= 0) and (not harvest_flag):
+            if (crop_mature or crop_dead
+                    or ((t + 1) == harvest_work[season])):
+                season_out[p, season, NS_DRY_YIELD] = harvested_yield
+                season_out[p, season, NS_FRESH_YIELD] = harvested_fresh
+                season_out[p, season, NS_YIELD_POT] = harvested_pot
+                season_out[p, season, NS_IRR_CUM] = harvested_irr
+                season_out[p, season, NS_HARVEST_STEP] = t
+                season_out[p, season, NS_HARVEST_DAY] = t + 1
+                harvest_flag = True
+                n_written = n_written + 1
+                status = STATUS_OK
+                end_day = t
+                out_final[p, OF_DRY_YIELD] = harvested_yield
+                out_final[p, OF_FRESH_YIELD] = harvested_fresh
+                out_final[p, OF_YIELD_POT] = harvested_pot
+                out_final[p, OF_BIOMASS] = biomass
+                out_final[p, OF_BIOMASS_NS] = biomass_ns
+                out_final[p, OF_HI_ADJ] = hi_adj
+                out_final[p, OF_DAP_END] = dap
+                out_final[p, OF_DAY_END] = end_day
+                out_final[p, OF_CROP_MATURE] = 1.0 if crop_mature else 0.0
+                out_final[p, OF_CROP_DEAD] = 1.0 if crop_dead else 0.0
+                out_final[p, OF_GERMINATED] = 1.0 if germinated else 0.0
+                out_final[p, OF_MATURITY_CD] = maturity_cd
+                out_final[p, OF_IRR_CUM] = harvested_irr
+
+        # Advance the clock.
+        if harvest_flag and (off_season == 0):
+            if season < n_seasons - 1:
+                season = season + 1
+                new_pd = adaptive_plant_index(
+                    plant_idx_seasons[season], nt, tmin2d, tmax2d, prcp2d, p,
+                    plant_trigger, plant_temp_thr, plant_t_window,
+                    plant_rain_thr, plant_rain_window, plant_max_delay)
+                delta = new_pd - plant_idx_seasons[season]
+                plant_work[season] = new_pd
+                harvest_work[season] = harvest_idx_seasons[season] + delta
+                t = plant_work[season]
+                season_started = False
+                continue
+            break
+
+        t = t + 1
+        if t >= nt:
+            break
+        if season < 0:
+            if t == plant_work[0]:
+                season = 0
+                season_started = False
+        elif (season < n_seasons - 1) and (t == plant_work[season + 1]):
+            season = season + 1
+            season_started = False
+
+    if n_written == 0 and status == STATUS_TRUNCATED:
+        out_final[p, OF_DRY_YIELD] = dry_yield
+        out_final[p, OF_FRESH_YIELD] = fresh_yield
+        out_final[p, OF_YIELD_POT] = yield_pot
+        out_final[p, OF_BIOMASS] = biomass
+        out_final[p, OF_BIOMASS_NS] = biomass_ns
+        out_final[p, OF_HI_ADJ] = hi_adj
+        out_final[p, OF_DAP_END] = dap
+        out_final[p, OF_DAY_END] = end_day
+    out_final[p, OF_STATUS] = status
+

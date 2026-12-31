@@ -17,13 +17,18 @@ from aquagrid.kernels import constants as C
 from aquagrid.params import (
     apply_crop_cube,
     apply_irrigation_cube,
+    apply_switch_gdd,
+    build_season_calendar,
     co2_concentration_for_year,
     crop_params_array,
+    default_field_params,
     default_irrigation_params,
+    fco2_by_day,
     field_params_array,
     groundwater_depth_series,
     initial_water_content,
     irrigation_params_array,
+    prepare_crop,
     soil_params,
 )
 from aquagrid.soil_grid import profiles_from_store
@@ -134,7 +139,7 @@ def _open_irrigation_cube(store: str | Path) -> xr.DataArray:
 
 def run_grid(
     climate: str | Path,
-    sowing: str | Path,
+    sowing: str | Path | None,
     output: str | Path,
     crop_name: str,
     soil_name: str | None = None,
@@ -158,6 +163,7 @@ def run_grid(
     fshape_cr: float | None = None,
     irrigation_zarr: str | Path | None = None,
     irrigation_schedule: str | Path | None = None,
+    clock: dict | None = None,
 ) -> Path:
     """Run AquaCrop over a grid, tile by tile, writing results to zarr.
 
@@ -194,12 +200,25 @@ def run_grid(
     outside the climate ``time`` axis, or the soil pixel is NaN. Other
     final fields stay 0.
 
+    ``clock`` turns on the multi-season calendar. ``planting_date`` and
+    optional ``harvest_date`` are ``mm/dd``. Seasons repeat across the
+    climate window, including a season that crosses 1 January.
+    ``off_season`` keeps the water balance between seasons.
+    ``fallow`` is the fallow ``FieldMngt`` vector. Adaptive planting
+    uses ``plant_trigger``, ``plant_temp_thr``, ``plant_t_window``,
+    ``plant_rain_thr``, ``plant_rain_window`` and ``plant_max_delay``.
+    The soil-moisture trigger does not move the date. When ``clock`` is
+    set, ``sowing`` may be omitted and every soil pixel is simulated.
+    A ``YYYYDDD`` sowing raster stays the one-date input when ``clock``
+    is omitted. Seasonal records go to group ``season``.
+
     ``backend`` is ``cpu`` or ``gpu``. ``tile`` is the tile edge in
     pixels. ``parallel`` runs one CPU thread per pixel; the GPU backend
     ignores it. ``evap_time_steps`` is the number of soil-evaporation
     substeps per day. ``max_season_days`` caps days after planting.
-    Status 0: the crop reached maturity, the canopy died, or days after
-    planting reached ``max_season_days``. Status 2: ``CalendarType`` 2
+    Status 0: the crop reached maturity, the canopy died, the harvest
+    date arrived, or days after planting reached ``max_season_days``.
+    Status 2: ``CalendarType`` 2
     and growing degree-days never rise strictly above maturity, or that
     crossing falls on day 365 or later. A calendar-day crop
     (``CalendarType`` 1) keeps the calendar prepared in Python. Other
@@ -214,7 +233,16 @@ def run_grid(
         raise ValueError("provide exactly one of soil_name or soil_zarr")
 
     ds = open_climate(climate)
-    sow = open_sowing(sowing, var=sowing_var)
+    clock_on = bool(clock and clock.get("planting_date"))
+    if clock_on and sowing is None:
+        sow = xr.DataArray(
+            np.ones((ds.sizes["y"], ds.sizes["x"]), np.int32),
+            dims=("y", "x"),
+        )
+    else:
+        if sowing is None:
+            raise ValueError("sowing is required when clock.planting_date is absent")
+        sow = open_sowing(sowing, var=sowing_var)
     if sow.shape != (ds.sizes["y"], ds.sizes["x"]):
         raise ValueError(
             f"sowing grid {sow.shape} does not match climate grid "
@@ -227,20 +255,73 @@ def run_grid(
         validate_soil_grid(soil_grid, ds.sizes["y"], ds.sizes["x"])
 
     time = pd.DatetimeIndex(ds.time.values)
-    sow_np = sow.values
-    plant_idx = sowing_to_plant_idx(sow_np, time)
+    sow_np = np.asarray(sow.values)
+    if clock_on:
+        plant_idx = np.where(sow_np > 0, 0, -1).astype(np.int64)
+    else:
+        plant_idx = sowing_to_plant_idx(sow_np, time)
 
     valid = sow_np > 0
     if not valid.any():
         raise ValueError("sowing grid has no valid (>0) pixels")
-    year = int(np.median(sow_np[valid] // 1000))
-    base_doy = int(np.median(sow_np[valid] % 1000))
-    nominal = pd.Timestamp(year=year, month=1, day=1) + pd.Timedelta(
-        days=base_doy - 1)
+    if clock_on:
+        year = int(time[0].year)
+        nominal = time[0]
+    else:
+        year = int(np.median(sow_np[valid] // 1000))
+        base_doy = int(np.median(sow_np[valid] % 1000))
+        nominal = pd.Timestamp(year=year, month=1, day=1) + pd.Timedelta(
+            days=base_doy - 1)
 
-    crop = Crop(crop_name, planting_date=nominal.strftime("%m/%d"))
-    co2 = co2_concentration_for_year(year)
-    cp = crop_params_array(crop, co2_conc=co2)
+    planting_mmdd = (
+        str(clock["planting_date"]) if clock_on else nominal.strftime("%m/%d"))
+    crop = Crop(
+        crop_name, planting_date=planting_mmdd,
+        harvest_date=None if not clock_on else clock.get("harvest_date"),
+        SwitchGDD=int((clock or {}).get("switch_gdd", 0) or 0),
+        SwitchGDDType=str((clock or {}).get("switch_gdd_type", "mean") or "mean"),
+    )
+    weather_df = pd.DataFrame({
+        "Date": time,
+        "MinTemp": np.nanmean(ds["tmin"].values, axis=(1, 2)),
+        "MaxTemp": np.nanmean(ds["tmax"].values, axis=(1, 2)),
+    })
+    prepare_crop(crop)
+    if clock_on and not crop.harvest_date:
+        from aquagrid.params import _default_harvest_mmdd
+        crop.harvest_date = _default_harvest_mmdd(
+            crop, weather_df, time[0], planting_mmdd)
+    if clock_on and crop.SwitchGDD == 1:
+        apply_switch_gdd(crop, weather_df, time[0], time[-1])
+    co2 = co2_concentration_for_year(year if not clock_on else int(time[0].year))
+    cp = crop_params_array(crop, co2_conc=co2, prepared=True)
+    clock_args = None
+    if clock_on:
+        plant_seasons, harvest_seasons = build_season_calendar(
+            time, planting_mmdd, crop.harvest_date, crop=crop,
+            weather_df=weather_df.assign(
+                MinTemp=weather_df.MinTemp, MaxTemp=weather_df.MaxTemp))
+        co2_day, fco2_day = fco2_by_day(crop, time)
+        fallow = None if clock.get("fallow_fp") is None else clock.get("fallow_fp")
+        clock_args = dict(
+            clock_on=True,
+            off_season=bool(clock.get("off_season", False)),
+            plant_idx_seasons=plant_seasons,
+            harvest_idx_seasons=harvest_seasons,
+            fco2_day=fco2_day,
+            co2_day=co2_day,
+            fallow_fp=default_field_params() if fallow is None else fallow,
+            plant_trigger=bool(clock.get("plant_trigger", False)),
+            plant_temp_thr=(
+                np.nan if clock.get("plant_temp_thr") is None
+                else float(clock.get("plant_temp_thr"))),
+            plant_t_window=int(clock.get("plant_t_window", 5) or 5),
+            plant_rain_thr=(
+                np.nan if clock.get("plant_rain_thr") is None
+                else float(clock.get("plant_rain_thr"))),
+            plant_rain_window=int(clock.get("plant_rain_window", 5) or 5),
+            plant_max_delay=int(clock.get("plant_max_delay", 60) or 60),
+        )
     if crop_zarr is not None:
         cube = _open_crop_cube(crop_zarr)
         if cube.sizes["y"] != ds.sizes["y"] or cube.sizes["x"] != ds.sizes["x"]:
@@ -302,6 +383,10 @@ def run_grid(
     final_t.to_zarr(output, mode="w", compute=False)
     if daily_t is not None:
         daily_t.to_zarr(output, group="daily", mode="a", compute=False)
+    n_seasons = 0 if clock_args is None else int(clock_args["plant_idx_seasons"].shape[0])
+    if clock_on:
+        _season_template(n_seasons, ds.y.values, ds.x.values).to_zarr(
+            output, group="season", mode="a", compute=False)
 
     ny, nx = sow_np.shape
     for y0 in range(0, ny, tile):
@@ -310,13 +395,43 @@ def run_grid(
             x1 = min(x0 + tile, nx)
             _run_tile(ds, plant_idx, cp, ip, fp, gp, z_gw, schedule, soil_ctx, time,
                       y0, y1, x0, x1, output, backend, save_daily,
-                      parallel, evap_time_steps, max_season_days)
+                      parallel, evap_time_steps, max_season_days, clock_args)
     return output
+
+
+def _season_template(n_seasons, y, x):
+    import dask.array as da
+
+    ny, nx = len(y), len(x)
+    season = np.arange(n_seasons)
+    return xr.Dataset(
+        {
+            "dry_yield": (("season", "y", "x"),
+                          da.zeros((n_seasons, ny, nx), chunks=(n_seasons, ny, nx),
+                                   dtype=np.float32)),
+            "fresh_yield": (("season", "y", "x"),
+                            da.zeros((n_seasons, ny, nx), chunks=(n_seasons, ny, nx),
+                                     dtype=np.float32)),
+            "yield_pot": (("season", "y", "x"),
+                          da.zeros((n_seasons, ny, nx), chunks=(n_seasons, ny, nx),
+                                   dtype=np.float32)),
+            "irr_cum": (("season", "y", "x"),
+                        da.zeros((n_seasons, ny, nx), chunks=(n_seasons, ny, nx),
+                                 dtype=np.float32)),
+            "harvest_step": (("season", "y", "x"),
+                             da.zeros((n_seasons, ny, nx), chunks=(n_seasons, ny, nx),
+                                      dtype=np.int16)),
+            "harvest_day": (("season", "y", "x"),
+                            da.zeros((n_seasons, ny, nx), chunks=(n_seasons, ny, nx),
+                                     dtype=np.int16)),
+        },
+        coords={"season": season, "y": y, "x": x},
+    )
 
 
 def _run_tile(ds, plant_idx, cp, ip, fp, gp, z_gw, schedule, soil_ctx, time,
               y0, y1, x0, x1, output, backend, save_daily,
-              parallel, evap_time_steps, max_season_days):
+              parallel, evap_time_steps, max_season_days, clock_args=None):
     tny, tnx = y1 - y0, x1 - x0
     npix = tny * tnx
     nt = len(time)
@@ -350,6 +465,11 @@ def _run_tile(ds, plant_idx, cp, ip, fp, gp, z_gw, schedule, soil_ctx, time,
             sp = sp.copy()
             sp[:, C.SP_FSHAPE_CR] = float(shape)
 
+    season_buf = None
+    clock_kw = {}
+    if clock_args is not None:
+        season_buf = np.zeros((npix, C.MAX_SEASONS, C.NS_N), np.float64)
+        clock_kw = dict(clock_args, season_out=season_buf)
     fin, daily = run_grid_arrays(
         tmin=weather["tmin"], tmax=weather["tmax"],
         prcp=weather["precip"], et0=weather["eto"],
@@ -357,6 +477,7 @@ def _run_tile(ds, plant_idx, cp, ip, fp, gp, z_gw, schedule, soil_ctx, time,
         ip=ip, fp=fp, gp=gp, z_gw=z_gw, schedule=sched,
         backend=backend, save_daily=save_daily, parallel=parallel,
         evap_time_steps=evap_time_steps, max_season_days=max_season_days,
+        **clock_kw,
     )
 
     region = {"y": slice(y0, y1), "x": slice(x0, x1)}
@@ -383,6 +504,37 @@ def _run_tile(ds, plant_idx, cp, ip, fp, gp, z_gw, schedule, soil_ctx, time,
         daily_ds.drop_vars(["time", "y", "x"]).to_zarr(
             output, group="daily",
             region={"time": slice(0, nt), **region})
+
+    if season_buf is not None:
+        n_seasons = int(clock_args["plant_idx_seasons"].shape[0])
+
+        def _season_field(index, dtype):
+            return (season_buf[:, :n_seasons, index]
+                    .reshape(tny, tnx, n_seasons)
+                    .transpose(2, 0, 1)
+                    .astype(dtype))
+
+        season_ds = xr.Dataset(
+            {
+                "dry_yield": (("season", "y", "x"),
+                              _season_field(C.NS_DRY_YIELD, np.float32)),
+                "fresh_yield": (("season", "y", "x"),
+                                _season_field(C.NS_FRESH_YIELD, np.float32)),
+                "yield_pot": (("season", "y", "x"),
+                              _season_field(C.NS_YIELD_POT, np.float32)),
+                "irr_cum": (("season", "y", "x"),
+                            _season_field(C.NS_IRR_CUM, np.float32)),
+                "harvest_step": (("season", "y", "x"),
+                                 _season_field(C.NS_HARVEST_STEP, np.int16)),
+                "harvest_day": (("season", "y", "x"),
+                                _season_field(C.NS_HARVEST_DAY, np.int16)),
+            },
+            coords={"season": np.arange(n_seasons),
+                    "y": ds.y.values[y0:y1], "x": ds.x.values[x0:x1]},
+        )
+        season_ds.drop_vars(["season", "y", "x"]).to_zarr(
+            output, group="season",
+            region={"season": slice(0, n_seasons), **region})
 
 
 def run_from_config(config: str | Path, backend: str | None = None) -> Path:
@@ -491,9 +643,38 @@ def run_from_config(config: str | Path, backend: str | None = None) -> Path:
     gp[C.GP_DRAIN_DEPTH] = 0.0 if depth is None else float(depth)
     gp[C.GP_DRAIN_TARGET] = np.nan if target is None else float(target)
     gp[C.GP_DRAIN_COEFF] = float(soil_cfg.get("drain_coeff", 1.0))
+    clock_cfg = cfg.get("clock") or {}
+    planting = clock_cfg.get("planting_date")
+    fallow_cfg = clock_cfg.get("fallow") or {}
+    clock = None
+    if planting:
+        clock = {
+            "planting_date": planting,
+            "harvest_date": clock_cfg.get("harvest_date"),
+            "off_season": bool(clock_cfg.get("off_season", False)),
+            "switch_gdd": int(clock_cfg.get("switch_gdd", 0) or 0),
+            "switch_gdd_type": clock_cfg.get("switch_gdd_type", "mean"),
+            "plant_trigger": bool(clock_cfg.get("plant_trigger", False)),
+            "plant_temp_thr": clock_cfg.get("plant_temp_thr"),
+            "plant_t_window": clock_cfg.get("plant_t_window", 5),
+            "plant_rain_thr": clock_cfg.get("plant_rain_thr"),
+            "plant_rain_window": clock_cfg.get("plant_rain_window", 5),
+            "plant_max_delay": clock_cfg.get("plant_max_delay", 60),
+            "fallow_fp": field_params_array(FieldMngt(
+                bunds=bool(fallow_cfg.get("bunds", False)),
+                z_bund=float(fallow_cfg.get("z_bund", 0)),
+                bund_water=float(fallow_cfg.get("bund_water", 0)),
+                mulches=bool(fallow_cfg.get("mulches", False)),
+                mulch_pct=float(fallow_cfg.get("mulch_pct", 50)),
+                f_mulch=float(fallow_cfg.get("f_mulch", 0.5)),
+                sr_inhb=bool(fallow_cfg.get("sr_inhb", False)),
+                curve_number_adj_pct=float(
+                    fallow_cfg.get("curve_number_adj_pct", 0)),
+            )),
+        }
     return run_grid(
         climate=cfg["climate"],
-        sowing=cfg["sowing"],
+        sowing=cfg.get("sowing"),
         output=cfg["output"],
         crop_name=cfg["crop"]["name"],
         soil_name=soil_cfg.get("name"),
@@ -516,4 +697,5 @@ def run_from_config(config: str | Path, backend: str | None = None) -> Path:
         fshape_cr=float(soil_cfg.get("fshape_cr", 16)),
         irrigation_zarr=irr_cfg.get("zarr"),
         irrigation_schedule=irr_cfg.get("schedule"),
+        clock=clock,
     )

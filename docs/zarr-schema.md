@@ -137,6 +137,14 @@ The kernel indexes this series by the climate day, not by days after
 planting. Method 3 requires the schedule. Methods 0, 1, 2, 4 and 5 do
 not read it.
 
+The `YYYYDDD` sowing raster is the one-date input. The YAML `clock`
+block repeats seasons from `mm/dd` planting and harvest dates across
+the climate window, including a season that crosses 1 January. With
+`clock.planting_date` set, sowing may be omitted. Seasonal records are
+written to group `season`: `dry_yield`, `fresh_yield`, `yield_pot`,
+`irr_cum`, `harvest_step` (last growing day) and `harvest_day` (the
+recorded harvest date index).
+
 One season per pixel. The YAML `groundwater` block carries a water
 table: one depth is constant, `method: constant` holds each depth until
 the next date, and `method: variable` interpolates between dates. The
@@ -161,7 +169,9 @@ antecedent-moisture adjustment.
 
 ## Outputs
 
-One season per pixel. Irrigation follows the
+A `YYYYDDD` run writes one season per pixel. A `clock` run writes one
+seasonal record per season in group `season`, and the root fields hold
+the last closed season. Irrigation follows the
 method above; method 0 applies none.
 
 Final fields are `(y, x)`: `dry_yield`, `fresh_yield`, `yield_pot`
@@ -175,7 +185,7 @@ net irrigation (including day-1 pre-irrigation) for method 4.
 
 | code | meaning |
 |------|---------|
-| 0 | Season closed: the crop reached maturity, the canopy died, or days after planting reached `max_season_days`. |
+| 0 | Season closed: the crop reached maturity, the canopy died, the harvest date arrived, or days after planting reached `max_season_days`. |
 | 1 | Not simulated: sowing is `<= 0`, the sowing date falls outside the climate `time` axis, or the soil pixel is NaN. Other final fields stay 0. |
 | 2 | GDD calendar was not built (`CalendarType` 2). Growing degree-days never rise strictly above maturity, or that crossing falls on day 365 or later of the season. A calendar-day crop (`CalendarType` 1) keeps the calendar prepared in Python. Other final fields stay 0. |
 | 3 | The climate series ended before maturity, canopy death, or the `max_season_days` cap. Final fields hold the season accumulated through the last climate day. |
