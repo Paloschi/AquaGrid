@@ -20,11 +20,6 @@ def prepare_crop(crop) -> None:
     """Fill in the static calendar values on an aquacrop ``Crop`` object,
     mirroring ``aquacrop.initialize.compute_crop_calendar`` (the parts that
     do not depend on weather)."""
-    if getattr(crop, "SwitchGDD", 0) == 1:
-        raise NotImplementedError(
-            "SwitchGDD (calendar->GDD conversion) is not supported; "
-            "provide the crop directly in GDD mode (CalendarType=2)")
-
     if crop.CalendarType == 1:
         if crop.Determinant == 1:
             crop.CanopyDevEndCD = round(crop.HIstartCD + (crop.FloweringCD / 2))
@@ -132,10 +127,241 @@ def co2_concentration_for_year(year: int) -> float:
     return float(np.interp(year, data.year, data.ppm))
 
 
+def _gdd_series(crop, tmin, tmax) -> np.ndarray:
+    """Daily growing degree days, matching ``compute_crop_calendar``."""
+    tmin = np.asarray(tmin, np.float64)
+    tmax = np.asarray(tmax, np.float64)
+    if crop.GDDmethod == 1:
+        tmean = (tmax + tmin) / 2.0
+        tmean = np.clip(tmean, crop.Tbase, crop.Tupp)
+        return tmean - crop.Tbase
+    if crop.GDDmethod == 2:
+        tmax_c = np.clip(tmax, crop.Tbase, crop.Tupp)
+        tmin_c = np.clip(tmin, crop.Tbase, crop.Tupp)
+        return (tmax_c + tmin_c) / 2.0 - crop.Tbase
+    if crop.GDDmethod == 3:
+        tmax_c = np.clip(tmax, crop.Tbase, crop.Tupp)
+        tmin_c = np.minimum(tmin, crop.Tupp)
+        tmean = (tmax_c + tmin_c) / 2.0
+        tmean = np.maximum(tmean, crop.Tbase)
+        return tmean - crop.Tbase
+    raise ValueError(f"unknown GDDmethod: {crop.GDDmethod}")
+
+
+def apply_switch_gdd(crop, weather_df: pd.DataFrame, sim_start, sim_end) -> None:
+    """Convert a calendar-day crop to GDD mode, matching ``SwitchGDD``.
+
+    Fills the calendar-day stages first, then replaces the GDD stages with
+    the mean or median accumulation across every season in the window.
+    ``MaturityCD`` stays the calendar-day value until a season starts.
+    """
+    if crop.CalendarType != 1:
+        return
+    prepare_crop(crop)
+    if getattr(crop, "SwitchGDD", 0) != 1:
+        return
+
+    start = pd.Timestamp(sim_start)
+    end = pd.Timestamp(sim_end)
+    weather = weather_df.copy()
+    weather["Date"] = pd.to_datetime(weather["Date"])
+    weather = weather.set_index("Date").sort_index()
+
+    planting = crop.planting_date
+    first = pd.Timestamp(f"{start.year}/{planting}")
+    if first < start:
+        first = pd.Timestamp(f"{start.year + 1}/{planting}")
+
+    gdd_lists = {
+        "Emergence": [], "Canopy10Pct": [], "MaxRooting": [], "MaxCanopy": [],
+        "CanopyDevEnd": [], "Senescence": [], "Maturity": [], "HIstart": [],
+        "HIend": [], "YieldFormation": [],
+    }
+    if crop.CropType == 3:
+        gdd_lists["FloweringEnd"] = []
+        gdd_lists["FloweringDuration"] = []
+
+    year = first.year
+    season_start = first
+    while season_start <= end:
+        next_plant = pd.Timestamp(f"{year + 1}/{planting}")
+        season_end = min(next_plant - pd.Timedelta(days=1), end)
+        season = weather.loc[season_start:season_end]
+        if len(season) == 0:
+            break
+        gdd = _gdd_series(crop, season.MinTemp, season.MaxTemp)
+        gdd_cum = np.cumsum(gdd)
+        gdd_lists["Emergence"].append(gdd_cum[int(crop.EmergenceCD)])
+        gdd_lists["Canopy10Pct"].append(gdd_cum[int(crop.Canopy10PctCD)])
+        gdd_lists["MaxRooting"].append(gdd_cum[int(crop.MaxRootingCD)])
+        gdd_lists["MaxCanopy"].append(gdd_cum[int(crop.MaxCanopyCD)])
+        gdd_lists["CanopyDevEnd"].append(gdd_cum[int(crop.CanopyDevEndCD)])
+        gdd_lists["Senescence"].append(gdd_cum[int(crop.SenescenceCD)])
+        gdd_lists["Maturity"].append(gdd_cum[int(crop.MaturityCD)])
+        gdd_lists["HIstart"].append(gdd_cum[int(crop.HIstartCD)])
+        gdd_lists["HIend"].append(gdd_cum[int(crop.HIendCD)])
+        gdd_lists["YieldFormation"].append(crop.HIend - crop.HIstart)
+        if crop.CropType == 3:
+            flowering_end = gdd_cum[int(crop.FloweringEndCD)]
+            gdd_lists["FloweringEnd"].append(flowering_end)
+            gdd_lists["FloweringDuration"].append(flowering_end - crop.HIstart)
+        year += 1
+        season_start = next_plant
+
+    reducer = np.median if crop.SwitchGDDType == "median" else np.mean
+    for stage, values in gdd_lists.items():
+        setattr(crop, stage, float(reducer(values)))
+
+    crop.CGC = (
+        np.log((((0.98 * crop.CCx) - crop.CCx) * crop.CC0) / (-0.25 * (crop.CCx ** 2)))
+    ) / (-(crop.MaxCanopy - crop.Emergence))
+    t_cd = crop.MaturityCD - crop.SenescenceCD
+    if t_cd <= 0:
+        t_cd = 1
+    cc_i = crop.CCx * (
+        1 - 0.05 * (np.exp(((3.33 * crop.CDC_CD) / (crop.CCx + 2.29)) * t_cd) - 1))
+    if cc_i < 0:
+        cc_i = 0
+    t_gdd = crop.Maturity - crop.Senescence
+    if t_gdd <= 0:
+        t_gdd = 5
+    crop.CDC = (
+        (crop.CCx + 2.29) * np.log((((cc_i / crop.CCx) - 1) / -0.05) + 1)
+    ) / (3.33 * t_gdd)
+    crop.CalendarType = 2
+
+    # AquaCrop-OSPy calls compute_crop_calendar again after the switch.
+    # CalendarType is now 2, so the GDD branch rebuilds the derived stages.
+    if crop.Determinant == 1:
+        crop.CanopyDevEnd = round(crop.HIstart + (crop.Flowering / 2))
+    else:
+        crop.CanopyDevEnd = crop.Senescence
+    crop.Canopy10Pct = round(
+        crop.Emergence + (np.log(0.1 / crop.CC0) / crop.CGC))
+    crop.MaxCanopy = round(
+        crop.Emergence
+        + (np.log((0.25 * crop.CCx * crop.CCx / crop.CC0)
+                  / (crop.CCx - (0.98 * crop.CCx))) / crop.CGC))
+    crop.HIend = crop.HIstart + crop.YldForm
+    if crop.CropType == 3:
+        crop.FloweringEnd = crop.HIstart + crop.Flowering
+
+    season = weather.loc[first:end]
+    gdd_cum = np.cumsum(_gdd_series(crop, season.MinTemp, season.MaxTemp))
+    crop.MaturityCD = int(np.argmax(gdd_cum > crop.Maturity) + 1)
+    crop.MaxCanopyCD = int(np.argmax(gdd_cum > crop.MaxCanopy) + 1)
+    crop.CanopyDevEndCD = int(np.argmax(gdd_cum > crop.CanopyDevEnd) + 1)
+    crop.HIstartCD = int(np.argmax(gdd_cum > crop.HIstart) + 1)
+    crop.HIendCD = int(np.argmax(gdd_cum > crop.HIend) + 1)
+    crop.YldFormCD = crop.HIendCD - crop.HIstartCD
+    if crop.CropType == 3:
+        flowering_end_cd = int(np.argmax(gdd_cum > crop.FloweringEnd) + 1)
+        crop.FloweringCD = flowering_end_cd - crop.HIstartCD
+
+
+def _default_harvest_mmdd(crop, weather_df, sim_start, planting_mmdd) -> str:
+    """Harvest ``mm/dd`` used when the crop leaves ``harvest_date`` empty."""
+    if crop.harvest_date:
+        return crop.harvest_date
+    if crop.CalendarType == 2:
+        start = pd.Timestamp(sim_start)
+        plant = pd.Timestamp(f"{start.year}/{planting_mmdd}")
+        if plant < start:
+            plant = pd.Timestamp(f"{start.year + 1}/{planting_mmdd}")
+        weather = weather_df.copy()
+        weather["Date"] = pd.to_datetime(weather["Date"])
+        season = weather.loc[weather.Date >= plant]
+        gdd = _gdd_series(crop, season.MinTemp, season.MaxTemp)
+        gdd_cum = np.cumsum(gdd.to_numpy() if hasattr(gdd, "to_numpy") else gdd)
+        maturity_cd = int(np.argmax(gdd_cum > crop.Maturity) + 1)
+    else:
+        maturity_cd = int(crop.MaturityCD)
+    plant = pd.Timestamp("1990/" + planting_mmdd)
+    harvest = plant + pd.Timedelta(days=maturity_cd + 30)
+    return f"{harvest.month}/{harvest.day}"
+
+
+def build_season_calendar(time, planting_mmdd, harvest_mmdd, *, crop=None,
+                          weather_df=None):
+    """Planting and harvest indices for every season inside ``time``.
+
+    Dates are ``mm/dd``. A season crosses 1 January when the planting
+    month/day is not before the harvest month/day. A first planting before
+    the climate start is dropped. Indices are into ``time``.
+    """
+    time = pd.DatetimeIndex(time)
+    start = time[0]
+    end = time[-1]
+    if harvest_mmdd is None:
+        if crop is None or weather_df is None:
+            raise ValueError("harvest_date is required without a crop calendar")
+        harvest_mmdd = _default_harvest_mmdd(crop, weather_df, start, planting_mmdd)
+
+    start_year, end_year = start.year, end.year
+    single_year = pd.Timestamp("1990/" + planting_mmdd) < pd.Timestamp(
+        "1990/" + harvest_mmdd)
+    if single_year:
+        mock_end = pd.Timestamp(f"1990/{end.month}/{end.day}")
+        mock_plant = pd.Timestamp("1990/" + planting_mmdd)
+        if mock_end <= mock_plant:
+            end_year -= 1
+        plant_years = list(range(start_year, end_year + 1))
+        harvest_years = plant_years
+    else:
+        if pd.Timestamp(f"{end_year + 2}/{harvest_mmdd}") < end:
+            plant_years = list(range(start_year, end_year + 1))
+            harvest_years = list(range(start_year + 1, end_year + 2))
+        else:
+            plant_years = list(range(start_year, end_year))
+            harvest_years = list(range(start_year + 1, end_year + 1))
+
+    if pd.Timestamp(f"{plant_years[0]}/{planting_mmdd}") < start:
+        plant_years = plant_years[1:]
+        harvest_years = harvest_years[1:]
+
+    plant_idx = []
+    harvest_idx = []
+    for plant_year, harvest_year in zip(plant_years, harvest_years):
+        plant = pd.Timestamp(f"{plant_year}/{planting_mmdd}")
+        harvest = pd.Timestamp(f"{harvest_year}/{harvest_mmdd}")
+        plant_hit = np.flatnonzero(time == plant)
+        harvest_hit = np.flatnonzero(time == harvest)
+        if plant_hit.size == 0:
+            continue
+        plant_idx.append(int(plant_hit[0]))
+        if harvest_hit.size == 0:
+            # Harvest date after the climate window: one past the last day.
+            harvest_idx.append(len(time) if harvest > end else -1)
+        else:
+            harvest_idx.append(int(harvest_hit[0]))
+    if not plant_idx:
+        raise ValueError("climate window contains no planting date")
+    return (np.asarray(plant_idx, np.int64), np.asarray(harvest_idx, np.int64))
+
+
+def fco2_by_day(crop, time) -> tuple[np.ndarray, np.ndarray]:
+    """CO2 concentration and ``fCO2`` for every day, keyed by that day's year."""
+    time = pd.DatetimeIndex(time)
+    years = time.year.to_numpy()
+    co2 = np.empty(len(time), np.float64)
+    fco2 = np.empty(len(time), np.float64)
+    cache = {}
+    for i, year in enumerate(years):
+        year = int(year)
+        if year not in cache:
+            conc = co2_concentration_for_year(year)
+            cache[year] = (conc, compute_fco2(crop, conc, 369.41))
+        co2[i], fco2[i] = cache[year]
+    return co2, fco2
+
+
 def crop_params_array(crop, co2_conc: float, co2_ref: float = 369.41,
                       prepared: bool = False) -> np.ndarray:
     """Flatten an aquacrop ``Crop`` into the kernel parameter array."""
     if not prepared:
+        if getattr(crop, "SwitchGDD", 0) == 1 and crop.CalendarType == 1:
+            raise ValueError(
+                "SwitchGDD needs the climate window; call apply_switch_gdd first")
         prepare_crop(crop)
     fco2 = compute_fco2(crop, co2_conc, co2_ref)
 

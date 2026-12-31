@@ -145,7 +145,7 @@ def test_schema_documents_status_codes():
 
 # Words each surface must repeat for the branch the kernel actually takes.
 _STATUS_FACTS = {
-    "0": ("maturity", "canopy", "max_season_days"),
+    "0": ("maturity", "canopy", "harvest", "max_season_days"),
     "1": ("sowing", "<= 0", "time", "NaN"),
     "2": ("CalendarType", "365", "maturity"),
     "3": ("before", "maturity", "canopy", "max_season_days"),
@@ -226,8 +226,17 @@ def test_status_texts_match_the_kernel():
         node for node in ast.walk(impl_tree)
         if isinstance(node, ast.If) and any(_assigns_name(stmt, "STATUS_OK") for stmt in node.body)
     ]
-    assert len(closed) == 1
-    assert {"crop_mature", "crop_dead", "dap", "max_season_days"} <= _names(closed[0].test)
+    assert len(closed) == 2
+    one_season = [
+        node for node in closed
+        if {"crop_mature", "crop_dead", "dap", "max_season_days"} <= _names(node.test)
+    ]
+    clock_season = [
+        node for node in closed
+        if {"crop_mature", "crop_dead", "harvest_work"} <= _names(node.test)
+    ]
+    assert len(one_season) == 1
+    assert len(clock_season) == 1
 
     calendar = _function(impl, "compute_calendar_cds")
     assert any(

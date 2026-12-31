@@ -263,8 +263,26 @@ OD_TILE_DRAIN = _p()       # lateral outflow from tile drains (mm)
 
 OD_N = next(_d)
 
+# ----------------------------------------------------------- seasonal records
+_u = iter(range(20))
+
+
+def _v() -> int:
+    return next(_u)
+
+
+NS_DRY_YIELD = _v()       # tonne/ha
+NS_FRESH_YIELD = _v()     # tonne/ha
+NS_YIELD_POT = _v()       # tonne/ha
+NS_IRR_CUM = _v()         # mm
+NS_HARVEST_STEP = _v()    # 0-based climate index of the last growing day
+NS_HARVEST_DAY = _v()     # climate index of the recorded harvest date
+NS_N = next(_u)
+
+MAX_SEASONS = 32
+
 # ------------------------------------------------------------------ statuses
-STATUS_OK = 0.0               # maturity, canopy death, or max_season_days
+STATUS_OK = 0.0               # maturity, canopy death, harvest date, or max_season_days
 STATUS_NOT_SIMULATED = 1.0    # sowing <= 0, outside the climate time axis, or soil NaN
 STATUS_NO_MATURITY_GDD = 2.0  # CalendarType 2: GDD never strictly above maturity, or day 365 or later
 STATUS_TRUNCATED = 3.0        # ended before maturity, canopy death, or max_season_days

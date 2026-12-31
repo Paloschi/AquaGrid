@@ -20,7 +20,7 @@
 <img alt="AquaCrop-OSPy" src="https://img.shields.io/badge/AquaCrop--OSPy-3.x-0F766E?style=flat-square">
 </p>
 <p>
-<img alt="Scope" src="https://img.shields.io/badge/scope-irrigation%20%7C%20one%20season-134E4A?style=flat-square">
+<img alt="Scope" src="https://img.shields.io/badge/scope-irrigation%20%7C%20clock-134E4A?style=flat-square">
 <img alt="Parity" src="https://img.shields.io/badge/parity-1e--12%20vs%20OSPy-0F766E?style=flat-square">
 <a href="https://www.conventionalcommits.org/"><img alt="Conventional Commits" src="https://img.shields.io/badge/commits-conventional-FE5196?style=flat-square&logo=conventionalcommits&logoColor=white"></a>
 </p>
@@ -70,7 +70,8 @@ started in [CyMP](https://github.com/Paloschi/CyMP) (Unioeste-LEA).
 | CLI        | **Typer** (`aquagrid`)                                                |
 | Tests      | **pytest** 8 — Ubuntu & Windows, Python 3.11 / 3.12                        |
 
-**Current scope:** one season per pixel, irrigation methods 0–5 (0 is
+**Current scope:** one season per pixel from a `YYYYDDD` sowing raster,
+or repeated seasons from the `clock` calendar, irrigation methods 0–5 (0 is
 rainfed), bunds, mulches, runoff adjustments, a water table and tile
 drainage. Soil: a single AquaCrop preset **or** a
 per-pixel zarr raster (HiHydroSoil hydraulics or sand/silt/clay
@@ -191,6 +192,27 @@ field:
   f_mulch: 0.5                   # evaporation reduction factor of the mulch
   sr_inhb: false                 # inhibit curve-number runoff
   curve_number_adj_pct: 0        # percent shift applied before antecedent moisture
+clock:
+  planting_date: null            # mm/dd; null keeps the YYYYDDD sowing raster
+  harvest_date: null             # mm/dd; null uses maturity plus 30 days
+  off_season: false              # keep the water balance between seasons
+  switch_gdd: 0                  # 1 converts a calendar-day crop to GDD mode
+  switch_gdd_type: mean          # mean | median across seasons
+  plant_trigger: false           # adaptive planting
+  plant_temp_thr: null           # degC; null leaves the temperature trigger off
+  plant_t_window: 5              # consecutive warm days
+  plant_rain_thr: null           # mm; null leaves the rain trigger off
+  plant_rain_window: 5           # days of accumulated rain
+  plant_max_delay: 60            # latest planting delay, days
+  fallow:
+    bunds: false
+    z_bund: 0
+    bund_water: 0
+    mulches: false
+    mulch_pct: 50
+    f_mulch: 0.5
+    sr_inhb: false
+    curve_number_adj_pct: 0
 groundwater:
   water_table: false             # constant or daily water-table depth
   method: constant               # constant holds each depth; variable interpolates
@@ -296,8 +318,8 @@ Details, units, and soil bands: [`docs/zarr-schema.md`](docs/zarr-schema.md).
 
 | Backend | Reference hardware | Throughput |
 | ------- | ------------------ | ---------- |
-| CPU (`njit` + `prange`) | Intel Core i7-13700 (all threads) | ~49k pixels/s |
-| GPU (`numba.cuda`) | RTX 3060 | ~43k pixels/s |
+| CPU (`njit` + `prange`) | Intel Core i7-13700 (all threads) | ~51k pixels/s |
+| GPU (`numba.cuda`) | RTX 3060 | ~45k pixels/s |
 
 One full season (540 days) per pixel, with the water table and tile drains off.
 

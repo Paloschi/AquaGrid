@@ -214,6 +214,48 @@ def test_gpu_groundwater_matches_ospy(weather_df, name, soil_name, depth, method
     assert_ospy_parity(model, fin, daily)
 
 
+@pytest.mark.parametrize("case", [
+    "two_seasons", "year_cross", "off_season_on", "off_season_off",
+    "harvest", "adaptive", "switch_gdd",
+])
+def test_gpu_clock_matches_ospy(weather_df, case):
+    """Multi-season clock cases match AquaCrop-OSPy on the CUDA kernel."""
+    from test_clock import assert_season_parity, run_clock_kernel, run_ospy_clock
+
+    if case == "two_seasons":
+        crop_kw, start, end, off = {}, "2019/05/15", "2021/04/19", False
+        planting = "05/15"
+    elif case == "year_cross":
+        crop_kw, start, end, off = {}, "2019/10/01", "2020/06/30", False
+        planting = "10/01"
+    elif case == "off_season_on":
+        crop_kw, start, end, off = {}, "2019/05/01", "2021/04/19", True
+        planting = "05/15"
+    elif case == "off_season_off":
+        crop_kw, start, end, off = {}, "2019/05/01", "2021/04/19", False
+        planting = "05/15"
+    elif case == "harvest":
+        crop_kw, start, end, off = {"harvest_date": "07/01"}, "2019/05/15", "2019/10/31", False
+        planting = "05/15"
+    elif case == "adaptive":
+        crop_kw = dict(PlantTrigger=True, PlantTempThr=16.0, PlantTWindow=5,
+                       PlantRainThr=10.0, PlantRainWindow=5, PlantMaxDelay=30)
+        start, end, off, planting = "2019/05/15", "2021/04/19", False, "05/15"
+    else:
+        crop_kw, start, end, off = {"SwitchGDD": 1}, "2019/05/15", "2019/12/31", False
+        planting = "05/15"
+
+    from aquacrop import Crop
+
+    model = run_ospy_clock(
+        weather_df, Crop("Maize", planting, **crop_kw),
+        sim_start=start, sim_end=end, off_season=off)
+    _fin, _daily, seasons, time = run_clock_kernel(
+        weather_df, Crop("Maize", planting, **crop_kw),
+        sim_start=start, sim_end=end, off_season=off, backend="gpu")
+    assert_season_parity(model, seasons, time)
+
+
 def test_gpu_tile_drainage_matches_ospy(weather_df):
     """Tile drainage matches AquaCrop-OSPy on the CUDA kernel."""
     from aquacrop import InitialWaterContent, Soil

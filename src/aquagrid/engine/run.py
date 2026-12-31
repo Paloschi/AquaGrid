@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from aquagrid.kernels.constants import CP_N, FP_N, GP_N, IP_N, OD_N, OF_N
+from aquagrid.kernels.constants import (
+    CP_N, FP_N, GP_N, IP_N, MAX_SEASONS, NS_N, OD_N, OF_N,
+)
 from aquagrid.params import (
     default_field_params, default_groundwater_params, default_irrigation_params,
 )
@@ -52,6 +54,20 @@ def run_grid_arrays(
     evap_time_steps: int = 20,
     max_season_days: int = 400,
     parallel: bool = True,
+    clock_on: bool = False,
+    off_season: bool = False,
+    plant_idx_seasons: np.ndarray | None = None,
+    harvest_idx_seasons: np.ndarray | None = None,
+    fco2_day: np.ndarray | None = None,
+    co2_day: np.ndarray | None = None,
+    fallow_fp: np.ndarray | None = None,
+    plant_trigger: bool = False,
+    plant_temp_thr: float = np.nan,
+    plant_t_window: int = 5,
+    plant_rain_thr: float = np.nan,
+    plant_rain_window: int = 5,
+    plant_max_delay: int = 60,
+    season_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Run one AquaCrop season for every pixel.
 
@@ -151,6 +167,44 @@ def run_grid_arrays(
     else:
         out_daily = np.zeros((OD_N, 1, 1), f8)
 
+    if season_out is None:
+        season_buf = np.zeros((npix, MAX_SEASONS, NS_N), f8)
+    else:
+        season_buf = np.ascontiguousarray(season_out, f8)
+        if season_buf.shape != (npix, MAX_SEASONS, NS_N):
+            raise ValueError(
+                f"season_out shape {season_buf.shape} does not match "
+                f"({npix}, {MAX_SEASONS}, {NS_N})")
+    if plant_idx_seasons is None:
+        plant_seasons = np.zeros(1, np.int64)
+    else:
+        plant_seasons = np.ascontiguousarray(plant_idx_seasons, np.int64)
+    if harvest_idx_seasons is None:
+        harvest_seasons = np.zeros(1, np.int64)
+    else:
+        harvest_seasons = np.ascontiguousarray(harvest_idx_seasons, np.int64)
+    n_seasons = int(plant_seasons.shape[0]) if clock_on else 0
+    if clock_on and harvest_seasons.shape[0] != n_seasons:
+        raise ValueError("planting and harvest season counts differ")
+    if n_seasons > MAX_SEASONS:
+        raise ValueError(f"at most {MAX_SEASONS} seasons")
+    if fco2_day is None:
+        fco2_series = np.ones(nt, f8)
+    else:
+        fco2_series = np.ascontiguousarray(fco2_day, f8)
+    if co2_day is None:
+        co2_series = np.zeros(nt, f8)
+    else:
+        co2_series = np.ascontiguousarray(co2_day, f8)
+    if fallow_fp is None:
+        fallow = default_field_params()
+    else:
+        fallow = np.ascontiguousarray(fallow_fp, f8)
+    th_start = np.zeros((npix, ncomp), f8)
+    cp_day = np.zeros((npix, CP_N), f8)
+    plant_work = np.zeros((npix, MAX_SEASONS), np.int64)
+    harvest_work = np.zeros((npix, MAX_SEASONS), np.int64)
+
     args = (
         plant_idx, nt, tmin, tmax, prcp, et0,
         cp2, sp2, ip2, fp2, gp2, schedule, z_gw,
@@ -162,6 +216,12 @@ def run_grid_arrays(
         th2d, thnew2d, flux2d, aer2d, thfcadj2d,
         int(evap_time_steps), int(max_season_days),
         out_final, save_daily, out_daily,
+        1 if clock_on else 0, 1 if off_season else 0,
+        plant_seasons, harvest_seasons, n_seasons,
+        fco2_series, co2_series, fallow,
+        1 if plant_trigger else 0, float(plant_temp_thr), int(plant_t_window),
+        float(plant_rain_thr), int(plant_rain_window), int(plant_max_delay),
+        th_start, cp_day, plant_work, harvest_work, season_buf,
     )
 
     if backend == "cpu":
@@ -175,4 +235,6 @@ def run_grid_arrays(
     else:
         raise ValueError(f"unknown backend: {backend!r}")
 
+    if season_out is not None:
+        season_out[:] = season_buf
     return out_final, (out_daily if save_daily else None)
