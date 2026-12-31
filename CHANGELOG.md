@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each planting resets crop state, recomputes `fCO2` from that season's year, and rebuilds the GDD calendar from the coming season.
 - Adaptive planting from the temperature and rain triggers, and `SwitchGDD` conversion of a calendar-day crop to GDD mode. The `YYYYDDD` sowing raster remains the one-date input.
 
+### Changed
+
+- README benchmark throughput on the reference hardware: ~51k pixels/s on CPU and ~45k pixels/s on GPU.
+
 ## [0.8.2] - 2026-12-22
 
 ### Fixed

@@ -318,8 +318,8 @@ Details, units, and soil bands: [`docs/zarr-schema.md`](docs/zarr-schema.md).
 
 | Backend | Reference hardware | Throughput |
 | ------- | ------------------ | ---------- |
-| CPU (`njit` + `prange`) | Intel Core i7-13700 (all threads) | ~49k pixels/s |
-| GPU (`numba.cuda`) | RTX 3060 | ~43k pixels/s |
+| CPU (`njit` + `prange`) | Intel Core i7-13700 (all threads) | ~51k pixels/s |
+| GPU (`numba.cuda`) | RTX 3060 | ~45k pixels/s |
 
 One full season (540 days) per pixel, with the water table and tile drains off.
 
