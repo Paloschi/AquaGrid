@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
 ### Added
 
 - Multi-season clock: planting and harvest dates in `mm/dd` across the climate window, including a season that crosses 1 January. A season ends at maturity, canopy death, or the harvest date. One seasonal record per season stores the harvest date and harvest step.
@@ -124,7 +126,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial AquaGrid package: zarr climate/sowing in, Numba CPU and GPU
   kernels, YAML CLI, and pytest suite with bit-exact AquaCrop-OSPy parity.
 
-[Unreleased]: https://github.com/Paloschi/aquagrid/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/Paloschi/aquagrid/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Paloschi/aquagrid/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/Paloschi/aquagrid/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/Paloschi/aquagrid/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Paloschi/aquagrid/compare/v0.7.0...v0.8.0
